@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="CSCS Quiz">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#0f766e">
+<title>CSCS Quiz</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --card: #ffffff; --text: #111827; --muted: #6b7280; --line: #e5e7eb;
+    --accent: #0f766e; --accent-text: #ffffff; --good: #d1fae5; --good-line: #10b981;
+    --bad: #fee2e2; --bad-line: #ef4444; --warn: #fef3c7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0f14; --card: #161b22; --text: #e5e7eb; --muted: #9ca3af; --line: #2a313b;
+      --accent: #14b8a6; --accent-text: #04201d; --good: #063b2c; --good-line: #10b981;
+      --bad: #3f1214; --bad-line: #f87171; --warn: #3b2f08;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 8px;
+    padding: calc(env(safe-area-inset-top) + 10px) 12px 10px; background: var(--card);
+    border-bottom: 1px solid var(--line); }
+  header h1 { flex: 1; margin: 0; font-size: 18px; text-align: center; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  header button { min-width: 64px; background: none; border: 0; color: var(--accent);
+    font-size: 16px; padding: 6px; cursor: pointer; }
+  header button[hidden] { visibility: hidden; display: inline-block; }
+  main { max-width: 720px; margin: 0 auto;
+    padding: 14px 14px calc(env(safe-area-inset-bottom) + 40px); }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+    margin: 22px 4px 8px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px; margin-bottom: 12px; }
+  .warn { background: var(--warn); }
+  .muted { color: var(--muted); font-size: 14px; }
+  .row { display: block; width: 100%; text-align: left; background: var(--card); color: var(--text);
+    border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 8px;
+    font-size: 16px; cursor: pointer; }
+  .row small { display: block; color: var(--muted); margin-top: 2px; }
+  button.primary, button.secondary, button.danger { width: 100%; padding: 14px; border-radius: 12px;
+    font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 10px; }
+  button.primary { background: var(--accent); color: var(--accent-text); border: 0; }
+  button.secondary { background: var(--card); color: var(--accent); border: 1px solid var(--line); }
+  button.danger { background: var(--card); color: var(--bad-line); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  label { display: block; font-size: 14px; font-weight: 600; margin: 14px 0 6px; }
+  input, select, textarea { width: 100%; padding: 11px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit; }
+  textarea { min-height: 140px; resize: vertical; }
+  details.pick { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; background: var(--card); }
+  details.pick summary { font-weight: 600; cursor: pointer; }
+  .chk { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; margin: 10px 0 0; }
+  .chk input { width: auto; margin-top: 3px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .status { margin-top: 10px; font-size: 14px; color: var(--muted); min-height: 1.4em; }
+  .error { color: var(--bad-line); }
+  .qmeta { font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+  .stem { font-size: 18px; font-weight: 600; margin: 0 0 14px; }
+  .opt { display: flex; gap: 10px; width: 100%; text-align: left; padding: 13px 14px; margin-bottom: 9px;
+    border-radius: 12px; border: 1.5px solid var(--line); background: var(--card); color: var(--text);
+    font-size: 16px; cursor: pointer; }
+  .opt b { min-width: 18px; }
+  .opt.correct { background: var(--good); border-color: var(--good-line); }
+  .opt.wrong { background: var(--bad); border-color: var(--bad-line); }
+  .explain { margin-top: 6px; padding: 12px 14px; border-radius: 12px; background: var(--bg);
+    border: 1px solid var(--line); font-size: 15px; }
+  .progress { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin-bottom: 14px; }
+  .progress div { height: 100%; background: var(--accent); }
+  .score { font-size: 44px; font-weight: 800; text-align: center; margin: 10px 0 0; }
+  .spinner { width: 34px; height: 34px; margin: 40px auto 14px; border: 4px solid var(--line);
+    border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .center { text-align: center; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <button id="backBtn" type="button" hidden>‹ Back</button>
+  <h1 id="title">CSCS Practice</h1>
+  <button id="gearBtn" type="button" aria-label="Settings">Settings</button>
+</header>
+<main id="view" aria-live="polite"></main>
+
+<script type="module">
+// ---------- Config ----------
+const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.min.mjs';
+const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.worker.min.mjs';
+
+const DOMAINS = [
+  { section: 'Scientific Foundations', name: 'Exercise Science' },
+  { section: 'Scientific Foundations', name: 'Sport Psychology' },
+  { section: 'Scientific Foundations', name: 'Nutrition' },
+  { section: 'Practical/Applied', name: 'Exercise Technique' },
+  { section: 'Practical/Applied', name: 'Program Design' },
+  { section: 'Practical/Applied', name: 'Program Implementation' },
+  { section: 'Practical/Applied', name: 'Organization & Administration' },
+];
+
+// Official NSCA CSCS Detailed Content Outline (Certification Handbook, Appendix F).
+// mix = [recall, application, analysis] item counts for the domain.
+const OUTLINE = {
+  'Exercise Science': { mix: [15, 26, 7], topics: [
+    ['A', 'Muscle Anatomy and Physiology', ['Muscle anatomy (muscle group names, specific muscles, fiber/cell structure)', 'Muscular dynamics during movement (sliding filament theory, type of muscle action)', 'Individual differences (biological age, training age, biological sex)']],
+    ['B', 'Neuromuscular Anatomy and Physiology', ['Neuromuscular anatomy (motor unit, fiber type, muscle spindle, Golgi tendon organ)', 'Neuromuscular responses to exercise (recruitment patterns, nerve conduction, summation)', 'Individual differences (biological age, training age, biological sex)']],
+    ['C', 'Biomechanics for Exercise Selection, Execution, and Sport Performance', ['Kinematics (anatomical planes, joint angles, velocity)', 'Kinetics (momentum, torque, power, work, force, center of gravity, impulse, center of pressure, force-velocity and force-time curves, isometric/isotonic/isokinetic, lever systems)', 'Role of muscles (agonist, antagonist, synergist, neutralizer, stabilizer)', 'Individual differences (biological age, training age, biological sex)']],
+    ['D', 'Bone and Connective Tissue Anatomy and Physiology', ['Bone and connective tissue anatomy', 'Responses to exercise and training', 'Individual differences (biological age, training age, biological sex)']],
+    ['E', 'Bioenergetics and Metabolism', ['Characteristics of the energy systems', 'Manipulating training variables (mode, intensity, duration, volume, work:rest ratio) to target energy systems', 'Individual differences (biological age, training age, biological sex)']],
+    ['F', 'Neuroendocrine Physiology', ['Functions of hormones (testosterone, growth hormone)', 'Neuroendocrine responses to exercise and training', 'Individual differences (biological age, training age, biological sex)']],
+    ['G', 'Cardiopulmonary Anatomy and Physiology', ['Cardiopulmonary anatomy (heart, vascular system, lungs)', 'Cardiopulmonary responses to exercise and training', 'Individual differences (biological age, training age, biological sex)']],
+    ['H', 'Physiological Adaptations', ['Impact of resistance training on physiological systems', 'Impact of conditioning on physiological systems']],
+    ['I', 'Integrated/Network Physiology', ['Interplay among physiological systems', 'Performance planning and management (training, sport science, recovery, sleep, travel, mental performance, nutrition)', 'Impact of fatigue (neuromuscular, metabolic) on performance', 'Techniques and strategies for restoration']],
+    ['J', 'Scientific Research and Statistics', ['Research process (design, basic statistics)', 'PICOT approach to answerable questions', 'Research evaluation (reliability and validity of tests and designs)', 'Practical applications of research']],
+  ]},
+  'Sport Psychology': { mix: [6, 12, 2], topics: [
+    ['A', 'Psycho-physiological Factors of Performance', ['Motivational theories (self-determination, goal orientation, achievement motivation)', 'Mental skills (arousal/emotional regulation, attentional control, imagery, reinforcement, confidence, self-talk)', 'Alignment of psychological and physiological factors', 'Interpersonal relationships (coach-athlete, team cohesion, leadership)']],
+    ['B', 'Athlete Mental Health and Wellness', ['Psychological impact of setbacks (injury, identity/transitions) and when to refer', 'Signs and symptoms of anxiety, stress, depression and when to refer', 'Eating disorders and disordered eating and when to refer']],
+  ]},
+  'Nutrition': { mix: [3, 6, 3], topics: [
+    ['A', 'Nutritional Factors Affecting Health and Performance', ['Scope of practice and when referral is needed', 'Nutrition for endurance, hypertrophy, strength, power, aerobic endurance (hydration, energy balance, macronutrient timing/quality, supplementation)', 'Impact of alcohol and drugs', 'Evidence-based vs unsupported body composition approaches (plate approach vs fad diets)']],
+    ['B', 'Supplement Efficacy and Safety', ['Lack of supplement regulation and third-party testing', 'Benefits and risks of supplements, ergogenic aids, and performance-enhancing drugs']],
+  ]},
+  'Program Design': { mix: [2, 21, 21], topics: [
+    ['A', 'Conduct Needs Analysis', ['Evaluate the sport (movement, physiological, injury analysis)', "Review athlete's history, training status, and goals", 'Select assessments (screening, performance testing, monitoring)', 'Analyze and benchmark results', 'Communicate recommendations to stakeholders']],
+    ['B', 'Training Methods and Modes', ['Physical preparation goals (endurance, hypertrophy, strength, power, energy system development)', 'Methods and modes (resistance, plyometric, speed, agility, mobility/flexibility)']],
+    ['C', 'Select Exercises', ['Exercises for desired qualities within the training period', 'Exercises to minimize injury (tendon loading, collision preparation)', 'Exercises for available facility, equipment, staff', 'Adjustments for injured athletes']],
+    ['D', 'Exercise Order', ['Order based on session goals', 'Order based on mechanical/metabolic interference (large to small, speed of movement, upper/lower alternation)']],
+    ['E', 'Exercise Intensities', ['External load (%1RM, body weight, RM loads, RPE)', 'Internal load (Karvonen method)']],
+    ['F', 'Training Volumes (sets x reps)', []],
+    ['G', 'Work:Rest, Recovery/Unloading, Frequency', ['Rest between reps, sets, exercises', 'Recovery between sessions', 'Training frequency in a microcycle', 'Recovery and unloading phases in the macrocycle']],
+    ['H', 'Exercise Progression (mode, intensity, duration, frequency, complexity)', []],
+    ['I', 'Periodization Strategies', ['Strategy by sport demands, needs, training age, goals (linear, nonlinear)', 'Strategy by phase (off-season, preseason, in-season)']],
+    ['J', 'Injury/Reconditioning/Return-to-Play Programs with the Interdisciplinary Team', []],
+    ['K', 'Communicate Program Goals, Design, and Outcomes to Stakeholders', []],
+  ]},
+  'Exercise Technique': { mix: [5, 15, 8], topics: [
+    ['A', 'Movement Preparation (soft tissue, mobility, PNF, CNS prep, dynamic stretching)', ['Demonstrate/explain technique (positions, mechanics, breathing)', 'Assess, cue, modify (arousal, focus, competency, safety)']],
+    ['B', 'Resistance Training Technique', ['Free weights (barbells, dumbbells, kettlebells): technique, spotting/setup, cueing', 'Machines (pulley, cam, hydraulic): technique, setup, cueing', 'Alternative equipment (sleds, logs, tires, flywheels, ropes, sandbags, med balls, bands)', 'Olympic weightlifting and derivatives (high pull, push jerk, power pull)']],
+    ['C', 'Speed, Agility, and Plyometric Technique', ['Acceleration, deceleration, change of direction', 'Safety protocol (athlete, environment, equipment)', 'Assess, cue, modify']],
+    ['D', 'Energy System Development', ['Explain session purpose, intensity, duration', 'Observe responses and adjust recovery periods/modalities']],
+    ['E', 'Restoration Techniques (breathing, stretching, active recovery)', ['Explain purpose and goals', 'Facilitate the activity']],
+  ]},
+  'Program Implementation': { mix: [3, 12, 7], topics: [
+    ['A', 'Coach Athletes Through Sessions', ['Prepare, define roles, set expectations', 'Motor learning and skill development (internal/external cues, progression/regression, demonstrations)', 'Observation and data collection for feedback', 'Debrief and evaluate coaching effectiveness']],
+    ['B', 'Testing and Monitoring', ['Equipment and protocols to assess strength, power, speed, aerobic capacity; monitor readiness (loads, HRV)', 'Conduct testing (data collection, warm-up, how to test, rest between trials, readiness)']],
+    ['C', 'Evaluate, Interpret, Communicate Results', ['Validity of test implementation and results', 'Analyze results (trend analysis, descriptive statistics)', 'Communicate with stakeholders while maintaining privacy', 'Adjust the program based on results and feedback']],
+  ]},
+  'Organization & Administration': { mix: [11, 5, 0], topics: [
+    ['A', 'Scope of Practice, NSCA Codes/Policies, Allied Health Collaboration, Referral', []],
+    ['B', 'Facility Policies and Procedures (cleaning/maintenance, rules, staff, scheduling, emergency procedures)', []],
+    ['C', 'Risk, Standard of Care, and Liability Reduction', []],
+    ['D', 'Unsafe Training Practices (overuse, overtraining, temperature-induced illness)', []],
+  ]},
+};
+const topicKey = (d, l) => `${d}|${l}`;
+function guidelineFor(keys) {
+  return keys.map(k => {
+    const [d, l] = k.split('|');
+    const t = OUTLINE[d]?.topics.find(x => x[0] === l);
+    if (!t) return '';
+    return `${d} ${l}. ${t[1]}` + (t[2].length ? '\n' + t[2].map((s, i) => `  ${i + 1}. ${s}`).join('\n') : '');
+  }).filter(Boolean).join('\n');
+}
+function topicPicker(selected = []) {
+  const sel = new Set(selected);
+  return Object.entries(OUTLINE).map(([d, o]) => `
+    <details class="pick" ${o.topics.some(t => sel.has(topicKey(d, t[0]))) ? 'open' : ''}>
+      <summary>${esc(d)}</summary>
+      ${o.topics.map(t => `<label class="chk"><input type="checkbox" name="topic" value="${esc(topicKey(d, t[0]))}" ${sel.has(topicKey(d, t[0])) ? 'checked' : ''}> <span><b>${t[0]}.</b> ${esc(t[1])}</span></label>`).join('')}
+    </details>`).join('');
+}
+function wirePicker() {
+  const sync = () => {
+    const keys = [...view.querySelectorAll('input[name=topic]:checked')].map(i => i.value);
+    if (keys.length) {
+      $('#gl').value = guidelineFor(keys);
+      $('#dom').value = keys[0].split('|')[0];
+    }
+  };
+  view.querySelectorAll('input[name=topic]').forEach(i => i.addEventListener('change', sync));
+}
+const checkedTopics = () => [...view.querySelectorAll('input[name=topic]:checked')].map(i => i.value);
+
+const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '', count: 22 };
+const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('cscs-settings') || '{}'));
+const saveSettings = () => localStorage.setItem('cscs-settings', JSON.stringify(settings));
+
+// ---------- Helpers ----------
+const view = document.getElementById('view');
+const titleEl = document.getElementById('title');
+const backBtn = document.getElementById('backBtn');
+let backFn = null;
+backBtn.addEventListener('click', () => backFn && backFn());
+document.getElementById('gearBtn').addEventListener('click', () => settingsView());
+
+function setBar(title, back) {
+  titleEl.textContent = title;
+  backFn = back;
+  backBtn.hidden = !back;
+  window.scrollTo(0, 0);
+}
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const $ = sel => view.querySelector(sel);
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+// ---------- Storage (IndexedDB, stays on this device) ----------
+let dbPromise;
+function db() {
+  return dbPromise ??= new Promise((res, rej) => {
+    const r = indexedDB.open('cscs-quiz', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('chapters', { keyPath: 'id' });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+async function os(mode) { return (await db()).transaction('chapters', mode).objectStore('chapters'); }
+async function allChapters() { return (await req((await os('readonly')).getAll())).sort((a, b) => a.number - b.number); }
+async function getChapter(id) { return req((await os('readonly')).get(id)); }
+async function putChapter(c) { return req((await os('readwrite')).put(c)); }
+async function deleteChapter(id) { return req((await os('readwrite')).delete(id)); }
+navigator.storage?.persist?.();
+
+function stats(c) {
+  const h = c.history || [];
+  if (!h.length) return 'Not practised yet';
+  const right = h.filter(x => x.correct).length;
+  return `${h.length} answered · ${Math.round(right * 100 / h.length)}% correct`;
+}
+
+// ---------- Home ----------
+async function home() {
+  setBar('CSCS Practice', null);
+  const chs = await allChapters();
+  let h = '';
+  if (!settings.apiKey) h += `<div class="card warn">Add your Gemini API key in <b>Settings</b> (top right) first.</div>`;
+  if (!chs.length) h += `<div class="card muted">No chapters yet. Tap <b>+ Add chapter</b> to import one from your textbook PDF.</div>`;
+  for (const d of DOMAINS) {
+    const items = chs.filter(c => c.domain === d.name);
+    if (!items.length) continue;
+    h += `<h2>${esc(d.section)} · ${esc(d.name)}</h2>`;
+    for (const c of items) {
+      h += `<button type="button" class="row" data-id="${esc(c.id)}"><b>Ch ${c.number}: ${esc(c.title)}</b><small>${stats(c)}</small></button>`;
+    }
+  }
+  h += `<button type="button" class="primary" id="addBtn">+ Add chapter</button>`;
+  view.innerHTML = h;
+  view.querySelectorAll('.row').forEach(b => b.addEventListener('click', () => chapterView(b.dataset.id)));
+  $('#addBtn').addEventListener('click', addChapterView);
+}
+
+// ---------- Chapter detail ----------
+async function chapterView(id) {
+  const c = await getChapter(id);
+  if (!c) return home();
+  setBar(`Chapter ${c.number}`, home);
+  const words = c.text.split(/\s+/).length;
+  view.innerHTML = `
+    <div class="card">
+      <div class="qmeta">${esc(c.domain)}</div>
+      <div class="stem">${esc(c.title)}</div>
+      <div class="muted">${stats(c)} · ${words.toLocaleString()} words of chapter text</div>
+    </div>
+    <div class="card"><b>Test guideline</b><div class="muted" style="white-space:pre-wrap;margin-top:6px">${esc(c.guideline || '(none added)')}</div></div>
+    <button type="button" class="primary" id="startBtn">Start quiz (${settings.count} new questions)</button>
+    <button type="button" class="secondary" id="editBtn">Edit guideline / title</button>
+    <button type="button" class="secondary" id="resetBtn">Reset question history</button>
+    <button type="button" class="danger" id="delBtn">Delete chapter</button>`;
+  $('#startBtn').addEventListener('click', () => quizView(c.id));
+  $('#editBtn').addEventListener('click', () => editChapterView(c));
+  $('#resetBtn').addEventListener('click', async () => {
+    if (!confirm('Clear answered-question history for this chapter?')) return;
+    c.history = []; await putChapter(c); chapterView(c.id);
+  });
+  $('#delBtn').addEventListener('click', async () => {
+    if (!confirm(`Delete "${c.title}"?`)) return;
+    await deleteChapter(c.id); home();
+  });
+}
+
+function editChapterView(c) {
+  setBar('Edit chapter', () => chapterView(c.id));
+  view.innerHTML = `
+    <form id="f">
+      <div class="two">
+        <div><label for="num">Chapter #</label><input id="num" type="number" min="1" max="99" value="${c.number}" required></div>
+        <div><label for="dom">Exam domain</label><select id="dom">${DOMAINS.map(d => `<option ${d.name === c.domain ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></div>
+      </div>
+      <label for="ttl">Title</label><input id="ttl" value="${esc(c.title)}" required>
+      <label>Exam outline topics</label>${topicPicker(c.topics || [])}
+      <label for="gl">Test guideline</label><textarea id="gl">${esc(c.guideline)}</textarea>
+      <button class="primary" type="submit">Save</button>
+    </form>`;
+  wirePicker();
+  $('#f').addEventListener('submit', async e => {
+    e.preventDefault();
+    c.topics = checkedTopics();
+    c.number = Math.max(1, parseInt($('#num').value, 10) || 1);
+    c.domain = $('#dom').value;
+    c.title = $('#ttl').value.trim() || c.title;
+    c.guideline = $('#gl').value.trim();
+    await putChapter(c); chapterView(c.id);
+  });
+}
+
+// ---------- Add chapter (PDF import) ----------
+let pdfjsLib = null;
+let loadedPdf = { name: null, doc: null };
+
+async function getPdfjs() {
+  if (!pdfjsLib) {
+    pdfjsLib = await import(PDFJS_URL);
+    pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+  }
+  return pdfjsLib;
+}
+
+async function extractText(doc, first, last, onProgress) {
+  const out = [];
+  for (let i = first; i <= last; i++) {
+    const page = await doc.getPage(i);
+    const tc = await page.getTextContent();
+    out.push(tc.items.map(it => (it.str || '') + (it.hasEOL ? '\n' : ' ')).join(''));
+    onProgress?.(i - first + 1, last - first + 1);
+  }
+  return out.join('\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+async function addChapterView() {
+  setBar('Add chapter', home);
+  const chs = await allChapters();
+  const nextNum = chs.length ? Math.max(...chs.map(c => c.number)) + 1 : 1;
+  view.innerHTML = `
+    <form id="f">
+      <div class="two">
+        <div><label for="num">Chapter #</label><input id="num" type="number" min="1" max="99" value="${nextNum}" required></div>
+        <div><label for="dom">Exam domain</label><select id="dom">${DOMAINS.map(d => `<option>${esc(d.name)}</option>`).join('')}</select></div>
+      </div>
+      <label for="ttl">Title</label><input id="ttl" placeholder="e.g. Structure and Function of Body Systems" required>
+      <label>Exam outline topics this chapter covers</label>
+      ${topicPicker()}
+      <label for="gl">Test guideline (auto-filled from your ticks; you can edit)</label>
+      <textarea id="gl" placeholder="Tick topics above"></textarea>
+      <label for="pdf">Textbook PDF</label>
+      <input id="pdf" type="file" accept="application/pdf,.pdf">
+      <div class="muted" id="pdfInfo">${loadedPdf.doc ? `Using: ${esc(loadedPdf.name)} (${loadedPdf.doc.numPages} pages). Pick again to change.` : 'Pick the PDF of your textbook.'}</div>
+      <div class="two">
+        <div><label for="p1">First PDF page</label><input id="p1" type="number" min="1" inputmode="numeric" required></div>
+        <div><label for="p2">Last PDF page</label><input id="p2" type="number" min="1" inputmode="numeric" required></div>
+      </div>
+      <div class="muted">Use the page position shown by your PDF viewer, not the number printed on the page.</div>
+      <button class="primary" type="submit" id="saveBtn">Import chapter</button>
+      <div class="status" id="status"></div>
+    </form>`;
+  wirePicker();
+  const status = $('#status');
+  const setStatus = (msg, isErr = false) => { status.textContent = msg; status.className = 'status' + (isErr ? ' error' : ''); };
+
+  $('#pdf').addEventListener('change', async e => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatus('Opening PDF…');
+    try {
+      const lib = await getPdfjs();
+      const doc = await lib.getDocument({ data: await file.arrayBuffer() }).promise;
+      loadedPdf = { name: file.name, doc };
+      $('#pdfInfo').textContent = `Using: ${file.name} (${doc.numPages} pages).`;
+      setStatus('');
+    } catch (err) {
+      setStatus('Could not open that PDF: ' + err.message, true);
+    }
+  });
+
+  $('#f').addEventListener('submit', async e => {
+    e.preventDefault();
+    const doc = loadedPdf.doc;
+    if (!doc) return setStatus('Pick your textbook PDF first.', true);
+    const p1 = parseInt($('#p1').value, 10), p2 = parseInt($('#p2').value, 10);
+    if (!(p1 >= 1 && p2 >= p1 && p2 <= doc.numPages)) return setStatus(`Pages must be between 1 and ${doc.numPages}, and first ≤ last.`, true);
+    const title = $('#ttl').value.trim();
+    if (!title) return setStatus('Add a title.', true);
+    $('#saveBtn').disabled = true;
+    try {
+      const text = await extractText(doc, p1, p2, (i, n) => setStatus(`Reading page ${i} of ${n}…`));
+      if (text.replace(/\s/g, '').length < 500) {
+        setStatus('Almost no text found on those pages. The PDF may be scanned images; it needs OCR first.', true);
+        $('#saveBtn').disabled = false;
+        return;
+      }
+      const chapter = {
+        id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random(),
+        number: Math.max(1, parseInt($('#num').value, 10) || 1),
+        title, domain: $('#dom').value, guideline: $('#gl').value.trim(), topics: checkedTopics(),
+        text, pages: [p1, p2], history: [], created: Date.now(),
+      };
+      await putChapter(chapter);
+      chapterView(chapter.id);
+    } catch (err) {
+      setStatus('Import failed: ' + err.message, true);
+      $('#saveBtn').disabled = false;
+    }
+  });
+}
+
+// ---------- AI question generation (Gemini) ----------
+const SYSTEM = `You write practice items for the NSCA CSCS (Certified Strength and Conditioning Specialist) exam.
+Every question must be answerable from the provided chapter excerpt and must test a competency in the given exam guideline.
+Rules: one best answer; exactly four options; plausible distractors; no "all of the above" or "none of the above";
+cover as many different subtopics as possible; explanations must justify the correct answer and briefly say why the
+most tempting distractor is wrong; never refer to option letters or positions in explanations.`;
+
+function randomExcerpt(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  const size = 3000, chunks = [];
+  for (let i = 0; i < text.length; i += size) chunks.push(text.slice(i, i + size));
+  const pick = shuffle([...chunks.keys()]).slice(0, Math.floor(maxChars / size)).sort((a, b) => a - b);
+  return pick.map(i => chunks[i]).join('\n…\n');
+}
+
+function cleanQuestions(qs, avoid) {
+  const seen = new Set(avoid.map(norm));
+  const out = [];
+  for (const q of qs) {
+    if (!q || typeof q.stem !== 'string' || !Array.isArray(q.options) || q.options.length !== 4) continue;
+    const ai = Number(q.answerIndex);
+    if (!Number.isInteger(ai) || ai < 0 || ai > 3) continue;
+    const key = norm(q.stem);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const correct = q.options[ai];
+    const options = shuffle([...q.options]);
+    out.push({ ...q, options, answerIndex: options.indexOf(correct) });
+  }
+  return out;
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let onRetry = null; // optional UI hook
+async function callGemini(body) {
+  const models = [settings.model, settings.backupModel].filter((m, i, a) => m && a.indexOf(m) === i);
+  const waits = [3000, 8000, 15000];
+  let lastErr;
+  for (const model of models) {
+    for (let attempt = 0; attempt <= waits.length; attempt++) {
+      try { return await callGeminiOnce(body, model); }
+      catch (err) {
+        lastErr = err;
+        if (!err.busy) throw err;
+        if (attempt < waits.length) {
+          onRetry?.(`Google's servers are busy. Retrying ${model} in ${waits[attempt] / 1000}s (attempt ${attempt + 2} of ${waits.length + 1})…`);
+          await sleep(waits[attempt]);
+        }
+      }
+    }
+    if (model !== models[models.length - 1]) onRetry?.(`${model} is still busy. Switching to backup model ${models[models.length - 1]}…`);
+  }
+  throw new Error(lastErr.message + (settings.backupModel ? '' : ' Tip: add a backup model in Settings.'));
+}
+
+async function callGeminiOnce(body, model) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  let r;
+  try {
+    r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.apiKey },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('Network error. Check your internet connection.');
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const msg = data?.error?.message || `HTTP ${r.status}`;
+    if (r.status === 429) throw new Error('Free-tier limit reached. Wait a minute and try again. (' + msg + ')');
+    if (r.status === 404) throw new Error(`Model "${model}" not found. Change the model name in Settings. (${msg})`);
+    if (r.status === 503 || r.status === 500 || /overloaded|high demand|unavailable/i.test(msg)) {
+      const e = new Error(`Google's servers are overloaded right now (${model}). Try again in a few minutes.`);
+      e.busy = true; throw e;
+    }
+    throw new Error(msg);
+  }
+  const cand = data.candidates?.[0];
+  const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+  if (!text) throw new Error('The AI returned nothing' + (cand?.finishReason ? ` (${cand.finishReason})` : '') + '. Try again.');
+  return { text, finishReason: cand?.finishReason };
+}
+
+function mixLine(c) {
+  const m = OUTLINE[c.domain]?.mix || [1, 2, 1];
+  const t = m[0] + m[1] + m[2];
+  const n = settings.count;
+  const r = Math.round(n * m[0] / t), an = Math.round(n * m[2] / t), ap = Math.max(0, n - r - an);
+  return `COGNITIVE MIX (matches the real exam for this domain): about ${r} recall, ${ap} application (realistic athlete/coaching scenarios), ${an} analysis (multi-step reasoning, interpreting data or programs).`;
+}
+
+async function generateQuiz(c) {
+  const avoid = (c.history || []).slice(-80).map(h => h.stem);
+  const prompt = `CHAPTER ${c.number}: ${c.title}
+EXAM DOMAIN: ${c.domain}
+TEST GUIDELINE FOR THIS CHAPTER:
+${c.guideline || '(not provided — use the main testable concepts in the excerpt)'}
+
+${mixLine(c)}
+Spread questions across ALL listed guideline items.
+Write ${settings.count} NEW multiple-choice questions.
+Do NOT repeat or closely paraphrase any of these previously asked questions:
+${avoid.length ? avoid.map(s => '- ' + s).join('\n') : '(none yet)'}
+
+CHAPTER EXCERPT:
+${randomExcerpt(c.text, 40000)}`;
+
+  const q = {
+    type: 'OBJECT',
+    properties: {
+      stem: { type: 'STRING' },
+      options: { type: 'ARRAY', items: { type: 'STRING' } },
+      answerIndex: { type: 'INTEGER' },
+      explanation: { type: 'STRING' },
+      cognitiveLevel: { type: 'STRING', enum: ['recall', 'application', 'analysis'] },
+      subtopic: { type: 'STRING' },
+    },
+    required: ['stem', 'options', 'answerIndex', 'explanation', 'cognitiveLevel', 'subtopic'],
+  };
+  const { text, finishReason } = await callGemini({
+    systemInstruction: { parts: [{ text: SYSTEM }] },
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: { type: 'OBJECT', properties: { questions: { type: 'ARRAY', items: q } }, required: ['questions'] },
+      temperature: 1.0,
+      maxOutputTokens: 32768,
+    },
+  });
+  let parsed;
+  try { parsed = JSON.parse(text); }
+  catch {
+    throw new Error(finishReason === 'MAX_TOKENS'
+      ? 'The answer was cut off. Lower the question count in Settings and try again.'
+      : 'The AI response was malformed. Try again.');
+  }
+  const qs = cleanQuestions(parsed.questions || [], avoid);
+  if (!qs.length) throw new Error('No usable questions came back. Try again.');
+  return qs;
+}
+
+// ---------- Quiz ----------
+async function quizView(id) {
+  const c = await getChapter(id);
+  if (!c) return home();
+  setBar(`Ch ${c.number} Quiz`, () => chapterView(id));
+  if (!settings.apiKey) {
+    view.innerHTML = `<div class="card warn">Add your Gemini API key in Settings first.</div>
+      <button type="button" class="primary" id="goSet">Open Settings</button>`;
+    $('#goSet').addEventListener('click', settingsView);
+    return;
+  }
+  view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted">Writing ${settings.count} fresh questions…<br>This can take 20–60 seconds.</p>`;
+  let qs;
+  onRetry = msg => { const p = view.querySelector('.center.muted'); if (p) p.textContent = msg; };
+  try { qs = await generateQuiz(c); }
+  catch (err) {
+    onRetry = null;
+    view.innerHTML = `<div class="card"><b>Couldn't generate the quiz</b><p class="error">${esc(err.message)}</p></div>
+      <button type="button" class="primary" id="retry">Try again</button>`;
+    $('#retry').addEventListener('click', () => quizView(id));
+    return;
+  }
+
+  let idx = 0, score = 0;
+  const missed = [];
+
+  function renderQ() {
+    const q = qs[idx];
+    view.innerHTML = `
+      <div class="progress"><div style="width:${(idx / qs.length) * 100}%"></div></div>
+      <div class="qmeta">Question ${idx + 1} of ${qs.length} · ${esc(q.cognitiveLevel || '')} · ${esc(q.subtopic || '')}</div>
+      <p class="stem">${esc(q.stem)}</p>
+      ${q.options.map((o, i) => `<button type="button" class="opt" data-i="${i}"><b>${'ABCD'[i]}</b><span>${esc(o)}</span></button>`).join('')}
+      <div id="after"></div>`;
+    view.querySelectorAll('.opt').forEach(b => b.addEventListener('click', () => answer(Number(b.dataset.i))));
+  }
+
+  async function answer(i) {
+    const q = qs[idx];
+    const correct = i === q.answerIndex;
+    view.querySelectorAll('.opt').forEach(b => {
+      b.disabled = true;
+      const bi = Number(b.dataset.i);
+      if (bi === q.answerIndex) b.classList.add('correct');
+      else if (bi === i) b.classList.add('wrong');
+    });
+    if (correct) score++; else missed.push({ q, picked: i });
+    $('#after').innerHTML = `
+      <div class="explain"><b>${correct ? 'Correct.' : 'Not quite.'}</b> ${esc(q.explanation)}</div>
+      <button type="button" class="primary" id="next">${idx + 1 < qs.length ? 'Next' : 'See score'}</button>`;
+    $('#next').addEventListener('click', () => { idx++; idx < qs.length ? renderQ() : renderEnd(); });
+    $('#next').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    c.history = [...(c.history || []), { stem: q.stem, correct, subtopic: q.subtopic, t: Date.now() }].slice(-500);
+    await putChapter(c);
+  }
+
+  function renderEnd() {
+    const pct = Math.round(score * 100 / qs.length);
+    view.innerHTML = `
+      <div class="card center">
+        <div class="score">${score} / ${qs.length}</div>
+        <div class="muted">${pct}% · CSCS pass mark is a scaled score of 70</div>
+      </div>
+      <button type="button" class="primary" id="again">New quiz</button>
+      <button type="button" class="secondary" id="done">Back to chapter</button>
+      ${missed.length ? `<h2>Review what you missed</h2>` + missed.map(({ q, picked }) => `
+        <div class="card">
+          <div class="qmeta">${esc(q.subtopic || '')}</div>
+          <b>${esc(q.stem)}</b>
+          <p class="error" style="margin:8px 0 4px">Your answer: ${esc(q.options[picked])}</p>
+          <p style="margin:0 0 8px">Correct: <b>${esc(q.options[q.answerIndex])}</b></p>
+          <div class="muted">${esc(q.explanation)}</div>
+        </div>`).join('') : ''}`;
+    $('#again').addEventListener('click', () => quizView(id));
+    $('#done').addEventListener('click', () => chapterView(id));
+  }
+
+  renderQ();
+}
+
+// ---------- Settings ----------
+function settingsView() {
+  setBar('Settings', home);
+  view.innerHTML = `
+    <form id="f">
+      <label for="key">Gemini API key</label>
+      <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(settings.apiKey)}" placeholder="AI...">
+      <div class="muted">Saved only on this device. Get one free at aistudio.google.com.</div>
+      <label for="model">Model</label>
+      <input id="model" autocapitalize="off" spellcheck="false" value="${esc(settings.model)}">
+      <div class="muted">Must be a free-tier model. If you get "model not found", check the model list in AI Studio.</div>
+      <label for="backup">Backup model (used if the main one is busy)</label>
+      <input id="backup" autocapitalize="off" spellcheck="false" value="${esc(settings.backupModel)}" placeholder="e.g. a Flash-Lite model from AI Studio">
+      <div class="muted">Optional. Copy another free model name from AI Studio.</div>
+      <label for="count">Questions per quiz (10–40)</label>
+      <input id="count" type="number" min="10" max="40" value="${settings.count}">
+      <button class="primary" type="submit">Save</button>
+      <button class="secondary" type="button" id="test">Test my key</button>
+      <div class="status" id="status"></div>
+    </form>`;
+  const status = $('#status');
+  const read = () => {
+    settings.apiKey = $('#key').value.trim();
+    settings.model = $('#model').value.trim() || DEFAULTS.model;
+    settings.backupModel = $('#backup').value.trim();
+    settings.count = Math.min(40, Math.max(10, parseInt($('#count').value, 10) || DEFAULTS.count));
+    $('#count').value = settings.count;
+    saveSettings();
+  };
+  $('#f').addEventListener('submit', e => { e.preventDefault(); read(); status.className = 'status'; status.textContent = 'Saved.'; });
+  $('#test').addEventListener('click', async () => {
+    read();
+    if (!settings.apiKey) { status.className = 'status error'; status.textContent = 'Paste your key first.'; return; }
+    status.className = 'status'; status.textContent = 'Testing…';
+    onRetry = msg => { status.textContent = msg; };
+    try {
+      await callGemini({ contents: [{ role: 'user', parts: [{ text: 'Reply with the single word OK.' }] }] });
+      status.textContent = '✅ Key works.';
+    } catch (err) {
+      status.className = 'status error'; status.textContent = '❌ ' + err.message;
+    }
+    onRetry = null;
+  });
+}
+
+home().catch(err => { view.innerHTML = `<div class="card error">Startup error: ${esc(err.message)}</div>`; });
+</script>
+</body>
+</html>
