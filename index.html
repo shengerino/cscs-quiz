@@ -79,6 +79,15 @@
     border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .center { text-align: center; }
+  .seg { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 8px; }
+  .seg button, .chip { padding: 9px 0; border-radius: 10px; border: 1px solid var(--line); background: var(--card);
+    color: var(--text); font-size: 15px; cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 700; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { padding: 6px 10px; font-size: 14px; color: var(--accent); }
+  .totd { display: block; width: 100%; text-align: left; border: 0; border-radius: 14px; padding: 14px 16px;
+    margin-bottom: 12px; background: var(--accent); color: var(--accent-text); font-size: 16px; cursor: pointer; }
+  .totd small { display: block; opacity: .85; margin-top: 2px; }
   button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
     outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
@@ -183,7 +192,8 @@ function wirePicker() {
     const keys = [...view.querySelectorAll('input[name=topic]:checked')].map(i => i.value);
     if (keys.length) {
       $('#gl').value = guidelineFor(keys);
-      $('#dom').value = keys[0].split('|')[0];
+      const dom = $('#dom');
+      if (dom) dom.value = keys[0].split('|')[0];
     }
   };
   view.querySelectorAll('input[name=topic]').forEach(i => i.addEventListener('change', sync));
@@ -218,14 +228,25 @@ const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
 let dbPromise;
 function db() {
   return dbPromise ??= new Promise((res, rej) => {
-    const r = indexedDB.open('cscs-quiz', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('chapters', { keyPath: 'id' });
+    const r = indexedDB.open('cscs-quiz', 2);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      if (!d.objectStoreNames.contains('chapters')) d.createObjectStore('chapters', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'id' });   // textbook PDF, Test of the Day
+      if (!d.objectStoreNames.contains('pages')) d.createObjectStore('pages', { keyPath: 'key' }); // cached page text
+    };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
   });
 }
 const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-async function os(mode) { return (await db()).transaction('chapters', mode).objectStore('chapters'); }
+async function store(name, mode) { return (await db()).transaction(name, mode).objectStore(name); }
+async function os(mode) { return store('chapters', mode); }
+async function getMeta(id) { return req((await store('meta', 'readonly')).get(id)); }
+async function putMeta(rec) { return req((await store('meta', 'readwrite')).put(rec)); }
+async function getTotd() {
+  return Object.assign({ id: 'totd', pages: '', topics: [], guideline: '', history: [], lastRun: null }, await getMeta('totd') || {});
+}
 async function allChapters() { return (await req((await os('readonly')).getAll())).sort((a, b) => a.number - b.number); }
 async function getChapter(id) { return req((await os('readonly')).get(id)); }
 async function putChapter(c) { return req((await os('readwrite')).put(c)); }
@@ -239,12 +260,46 @@ function stats(c) {
   return `${h.length} answered · ${Math.round(right * 100 / h.length)}% correct`;
 }
 
+// ---------- Question count picker ----------
+const MIN_Q = 1, MAX_Q = 40;
+const clampCount = v => Math.min(MAX_Q, Math.max(MIN_Q, parseInt(v, 10) || settings.count));
+const qWord = n => `${n} question${n === 1 ? '' : 's'}`;
+function countPicker() {
+  return `<label for="qn">Number of questions</label>
+    <div class="seg" role="group" aria-label="Quick pick">${[5, 10, 20, 30, 40].map(n =>
+      `<button type="button" data-n="${n}" aria-pressed="false">${n}</button>`).join('')}</div>
+    <input id="qn" type="number" min="${MIN_Q}" max="${MAX_Q}" inputmode="numeric" value="${settings.count}" aria-describedby="qnHelp">
+    <div class="muted" id="qnHelp">Tap a preset or type any number from ${MIN_Q} to ${MAX_Q}.</div>`;
+}
+// Wires the picker; returns a getter that clamps the value and remembers it as the next default.
+function wireCount(onChange) {
+  const inp = $('#qn');
+  const sync = () => {
+    const n = clampCount(inp.value);
+    view.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.n) === n)));
+    onChange?.(n);
+  };
+  view.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => { inp.value = b.dataset.n; sync(); }));
+  inp.addEventListener('input', sync);
+  inp.addEventListener('change', () => { inp.value = clampCount(inp.value); sync(); });
+  sync();
+  return () => {
+    const n = clampCount(inp.value);
+    inp.value = n;
+    settings.count = n; saveSettings();
+    return n;
+  };
+}
+
 // ---------- Home ----------
 async function home() {
   setBar('CSCS Practice', null);
   const chs = await allChapters();
+  const totd = await getTotd();
   let h = '';
   if (!settings.apiKey) h += `<div class="card warn">Add your Gemini API key in <b>Settings</b> (top right) first.</div>`;
+  h += `<button type="button" class="totd" id="totdBtn"><b>📅 Test of the Day</b><small>${totd.pages
+    ? `Last covered pages ${esc(totd.pages)} · tap to change pages and start` : 'Pick any pages to revise, every time'}</small></button>`;
   if (!chs.length) h += `<div class="card muted">No chapters yet. Tap <b>+ Add chapter</b> to import one from your textbook PDF.</div>`;
   for (const d of DOMAINS) {
     const items = chs.filter(c => c.domain === d.name);
@@ -258,6 +313,7 @@ async function home() {
   view.innerHTML = h;
   view.querySelectorAll('.row').forEach(b => b.addEventListener('click', () => chapterView(b.dataset.id)));
   $('#addBtn').addEventListener('click', addChapterView);
+  $('#totdBtn').addEventListener('click', totdView);
 }
 
 // ---------- Chapter detail ----------
@@ -273,11 +329,13 @@ async function chapterView(id) {
       <div class="muted">${stats(c)} · ${words.toLocaleString()} words of chapter text</div>
     </div>
     <div class="card"><b>Test guideline</b><div class="muted" style="white-space:pre-wrap;margin-top:6px">${esc(c.guideline || '(none added)')}</div></div>
-    <button type="button" class="primary" id="startBtn">Start quiz (${settings.count} new questions)</button>
+    <div class="card">${countPicker()}
+      <button type="button" class="primary" id="startBtn">Start quiz</button></div>
     <button type="button" class="secondary" id="editBtn">Edit guideline / title</button>
     <button type="button" class="secondary" id="resetBtn">Reset question history</button>
     <button type="button" class="danger" id="delBtn">Delete chapter</button>`;
-  $('#startBtn').addEventListener('click', () => quizView(c.id));
+  const getCount = wireCount(n => { $('#startBtn').textContent = `Start quiz (${qWord(n)})`; });
+  $('#startBtn').addEventListener('click', () => quizView(c.id, getCount()));
   $('#editBtn').addEventListener('click', () => editChapterView(c));
   $('#resetBtn').addEventListener('click', async () => {
     if (!confirm('Clear answered-question history for this chapter?')) return;
@@ -316,7 +374,7 @@ function editChapterView(c) {
 
 // ---------- Add chapter (PDF import) ----------
 let pdfjsLib = null;
-let loadedPdf = { name: null, doc: null };
+let loadedPdf = { name: null, doc: null, key: null };
 
 async function getPdfjs() {
   if (!pdfjsLib) {
@@ -326,15 +384,70 @@ async function getPdfjs() {
   return pdfjsLib;
 }
 
+async function pageText(doc, i) {
+  const page = await doc.getPage(i);
+  const tc = await page.getTextContent();
+  return tc.items.map(it => (it.str || '') + (it.hasEOL ? '\n' : ' ')).join('');
+}
+
 async function extractText(doc, first, last, onProgress) {
   const out = [];
   for (let i = first; i <= last; i++) {
-    const page = await doc.getPage(i);
-    const tc = await page.getTextContent();
-    out.push(tc.items.map(it => (it.str || '') + (it.hasEOL ? '\n' : ' ')).join(''));
+    out.push(await pageText(doc, i));
     onProgress?.(i - first + 1, last - first + 1);
   }
   return out.join('\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// Text for an arbitrary list of pages, cached on this device so repeat revisions are instant.
+async function textForPages(doc, pages, onProgress) {
+  const out = [];
+  for (let k = 0; k < pages.length; k++) {
+    const n = pages[k], key = `${loadedPdf.key}|${n}`;
+    let rec = await req((await store('pages', 'readonly')).get(key));
+    if (!rec) {
+      rec = { key, text: await pageText(doc, n) };
+      await req((await store('pages', 'readwrite')).put(rec)).catch(() => {});
+    }
+    out.push(`[Page ${n}]\n` + rec.text);
+    onProgress?.(k + 1, pages.length);
+  }
+  return out.join('\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// The textbook PDF is saved on this device the first time you pick it, so you don't have to pick it again.
+async function openPickedPdf(file) {
+  const lib = await getPdfjs();
+  const buf = await file.arrayBuffer();
+  const copy = buf.slice(0); // pdf.js takes ownership of the buffer it is given
+  const doc = await lib.getDocument({ data: buf }).promise;
+  const key = `${file.name}|${file.size}`;
+  loadedPdf = { name: file.name, doc, key };
+  let saved = true;
+  try {
+    const old = await getMeta('textbookInfo');
+    if (old?.key !== key) await req((await store('pages', 'readwrite')).clear());
+    await putMeta({ id: 'textbook', data: copy });
+    await putMeta({ id: 'textbookInfo', name: file.name, numPages: doc.numPages, key });
+  } catch { saved = false; }
+  return { doc, saved };
+}
+
+async function ensurePdf(setStatus) {
+  if (loadedPdf.doc) return loadedPdf.doc;
+  const [info, rec] = await Promise.all([getMeta('textbookInfo'), getMeta('textbook')]);
+  if (!info || !rec?.data) return null;
+  setStatus?.('Opening saved textbook…');
+  const lib = await getPdfjs();
+  const doc = await lib.getDocument({ data: new Uint8Array(rec.data.slice(0)) }).promise;
+  loadedPdf = { name: info.name, doc, key: info.key };
+  return doc;
+}
+
+async function pdfInfoText() {
+  if (loadedPdf.doc) return `Using: ${loadedPdf.name} (${loadedPdf.doc.numPages} pages). Pick again to change.`;
+  const info = await getMeta('textbookInfo');
+  return info ? `Using saved: ${info.name} (${info.numPages} pages). Pick again to change.` : 'Pick the PDF of your textbook.';
 }
 
 async function addChapterView() {
@@ -354,7 +467,7 @@ async function addChapterView() {
       <textarea id="gl" placeholder="Tick topics above"></textarea>
       <label for="pdf">Textbook PDF</label>
       <input id="pdf" type="file" accept="application/pdf,.pdf">
-      <div class="muted" id="pdfInfo">${loadedPdf.doc ? `Using: ${esc(loadedPdf.name)} (${loadedPdf.doc.numPages} pages). Pick again to change.` : 'Pick the PDF of your textbook.'}</div>
+      <div class="muted" id="pdfInfo">${esc(await pdfInfoText())}</div>
       <div class="two">
         <div><label for="p1">First PDF page</label><input id="p1" type="number" min="1" inputmode="numeric" required></div>
         <div><label for="p2">Last PDF page</label><input id="p2" type="number" min="1" inputmode="numeric" required></div>
@@ -372,11 +485,9 @@ async function addChapterView() {
     if (!file) return;
     setStatus('Opening PDF…');
     try {
-      const lib = await getPdfjs();
-      const doc = await lib.getDocument({ data: await file.arrayBuffer() }).promise;
-      loadedPdf = { name: file.name, doc };
+      const { doc, saved } = await openPickedPdf(file);
       $('#pdfInfo').textContent = `Using: ${file.name} (${doc.numPages} pages).`;
-      setStatus('');
+      setStatus(saved ? '' : "Couldn't save the PDF on this device, so you'll need to pick it again next time.");
     } catch (err) {
       setStatus('Could not open that PDF: ' + err.message, true);
     }
@@ -384,7 +495,8 @@ async function addChapterView() {
 
   $('#f').addEventListener('submit', async e => {
     e.preventDefault();
-    const doc = loadedPdf.doc;
+    let doc;
+    try { doc = await ensurePdf(setStatus); } catch (err) { return setStatus('Could not open the saved PDF: ' + err.message, true); }
     if (!doc) return setStatus('Pick your textbook PDF first.', true);
     const p1 = parseInt($('#p1').value, 10), p2 = parseInt($('#p2').value, 10);
     if (!(p1 >= 1 && p2 >= p1 && p2 <= doc.numPages)) return setStatus(`Pages must be between 1 and ${doc.numPages}, and first ≤ last.`, true);
@@ -415,7 +527,7 @@ async function addChapterView() {
 
 // ---------- AI question generation (Gemini) ----------
 const SYSTEM = `You write practice items for the NSCA CSCS (Certified Strength and Conditioning Specialist) exam.
-Every question must be answerable from the provided chapter excerpt and must test a competency in the given exam guideline.
+Every question must be answerable from the provided textbook excerpt and must test a competency in the given exam guideline.
 Rules: one best answer; exactly four options; plausible distractors; no "all of the above" or "none of the above";
 cover as many different subtopics as possible; explanations must justify the correct answer and briefly say why the
 most tempting distractor is wrong; never refer to option letters or positions in explanations.`;
@@ -497,29 +609,30 @@ async function callGeminiOnce(body, model) {
   return { text, finishReason: cand?.finishReason };
 }
 
-function mixLine(c) {
-  const m = OUTLINE[c.domain]?.mix || [1, 2, 1];
+function mixLine(m, n) {
+  m = m || [1, 2, 1];
   const t = m[0] + m[1] + m[2];
-  const n = settings.count;
   const r = Math.round(n * m[0] / t), an = Math.round(n * m[2] / t), ap = Math.max(0, n - r - an);
   return `COGNITIVE MIX (matches the real exam for this domain): about ${r} recall, ${ap} application (realistic athlete/coaching scenarios), ${an} analysis (multi-step reasoning, interpreting data or programs).`;
 }
 
-async function generateQuiz(c) {
-  const avoid = (c.history || []).slice(-80).map(h => h.stem);
-  const prompt = `CHAPTER ${c.number}: ${c.title}
-EXAM DOMAIN: ${c.domain}
-TEST GUIDELINE FOR THIS CHAPTER:
-${c.guideline || '(not provided — use the main testable concepts in the excerpt)'}
+// src = { header, guideline, mix, text, history }
+async function generateQuiz(src, n) {
+  const avoid = (src.history || []).slice(-80).map(h => h.stem);
+  const prompt = `${src.header}
 
-${mixLine(c)}
+TEST GUIDELINE:
+${src.guideline || '(not provided — use the main testable concepts in the excerpt)'}
+
+${mixLine(src.mix, n)}
 Spread questions across ALL listed guideline items.
-Write ${settings.count} NEW multiple-choice questions.
+
+Write exactly ${qWord(n)} (NEW multiple-choice).
 Do NOT repeat or closely paraphrase any of these previously asked questions:
 ${avoid.length ? avoid.map(s => '- ' + s).join('\n') : '(none yet)'}
 
-CHAPTER EXCERPT:
-${randomExcerpt(c.text, 40000)}`;
+TEXTBOOK EXCERPT:
+${randomExcerpt(src.text, 40000)}`;
 
   const q = {
     type: 'OBJECT',
@@ -547,36 +660,52 @@ ${randomExcerpt(c.text, 40000)}`;
   try { parsed = JSON.parse(text); }
   catch {
     throw new Error(finishReason === 'MAX_TOKENS'
-      ? 'The answer was cut off. Lower the question count in Settings and try again.'
+      ? 'The answer was cut off. Choose fewer questions and try again.'
       : 'The AI response was malformed. Try again.');
   }
   const qs = cleanQuestions(parsed.questions || [], avoid);
   if (!qs.length) throw new Error('No usable questions came back. Try again.');
-  return qs;
+  return qs.slice(0, n);
 }
 
 // ---------- Quiz ----------
-async function quizView(id) {
+function chapterSource(c) {
+  return { header: `CHAPTER ${c.number}: ${c.title}\nEXAM DOMAIN: ${c.domain}`,
+    guideline: c.guideline, mix: OUTLINE[c.domain]?.mix, text: c.text, history: c.history };
+}
+
+async function quizView(id, count = settings.count) {
   const c = await getChapter(id);
   if (!c) return home();
-  setBar(`Ch ${c.number} Quiz`, () => chapterView(id));
+  runQuiz({
+    title: `Ch ${c.number} Quiz`, back: () => chapterView(id), backLabel: 'Back to chapter', count,
+    source: () => chapterSource(c),
+    record: async entry => { c.history = [...(c.history || []), entry].slice(-500); await putChapter(c); },
+  });
+}
+
+// opts = { title, back, backLabel, count, source(): src, record(entry) }
+async function runQuiz(opts) {
+  const { title, back, backLabel, count, source, record } = opts;
+  setBar(title, back);
   if (!settings.apiKey) {
     view.innerHTML = `<div class="card warn">Add your Gemini API key in Settings first.</div>
       <button type="button" class="primary" id="goSet">Open Settings</button>`;
     $('#goSet').addEventListener('click', settingsView);
     return;
   }
-  view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted">Writing ${settings.count} fresh questions…<br>This can take 20–60 seconds.</p>`;
+  view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted">Writing ${qWord(count)}…<br>This can take 20–60 seconds.</p>`;
   let qs;
   onRetry = msg => { const p = view.querySelector('.center.muted'); if (p) p.textContent = msg; };
-  try { qs = await generateQuiz(c); }
+  try { qs = await generateQuiz(source(), count); }
   catch (err) {
     onRetry = null;
     view.innerHTML = `<div class="card"><b>Couldn't generate the quiz</b><p class="error">${esc(err.message)}</p></div>
       <button type="button" class="primary" id="retry">Try again</button>`;
-    $('#retry').addEventListener('click', () => quizView(id));
+    $('#retry').addEventListener('click', () => runQuiz(opts));
     return;
   }
+  onRetry = null;
 
   let idx = 0, score = 0;
   const missed = [];
@@ -607,8 +736,7 @@ async function quizView(id) {
       <button type="button" class="primary" id="next">${idx + 1 < qs.length ? 'Next' : 'See score'}</button>`;
     $('#next').addEventListener('click', () => { idx++; idx < qs.length ? renderQ() : renderEnd(); });
     $('#next').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    c.history = [...(c.history || []), { stem: q.stem, correct, subtopic: q.subtopic, t: Date.now() }].slice(-500);
-    await putChapter(c);
+    await record({ stem: q.stem, correct, subtopic: q.subtopic, t: Date.now() });
   }
 
   function renderEnd() {
@@ -618,8 +746,8 @@ async function quizView(id) {
         <div class="score">${score} / ${qs.length}</div>
         <div class="muted">${pct}% · CSCS pass mark is a scaled score of 70</div>
       </div>
-      <button type="button" class="primary" id="again">New quiz</button>
-      <button type="button" class="secondary" id="done">Back to chapter</button>
+      <button type="button" class="primary" id="again">New quiz (${qWord(count)})</button>
+      <button type="button" class="secondary" id="done">${esc(backLabel)}</button>
       ${missed.length ? `<h2>Review what you missed</h2>` + missed.map(({ q, picked }) => `
         <div class="card">
           <div class="qmeta">${esc(q.subtopic || '')}</div>
@@ -628,11 +756,141 @@ async function quizView(id) {
           <p style="margin:0 0 8px">Correct: <b>${esc(q.options[q.answerIndex])}</b></p>
           <div class="muted">${esc(q.explanation)}</div>
         </div>`).join('') : ''}`;
-    $('#again').addEventListener('click', () => quizView(id));
-    $('#done').addEventListener('click', () => chapterView(id));
+    $('#again').addEventListener('click', () => runQuiz(opts));
+    $('#done').addEventListener('click', back);
   }
 
   renderQ();
+}
+
+// ---------- Test of the Day ----------
+// Parses "45-62, 80, 84–90" into a sorted list of unique page numbers.
+function parsePages(str, max) {
+  const parts = String(str).replace(/\s*[-–—]\s*/g, '-').split(/[,;\s]+/).filter(Boolean);
+  if (!parts.length) throw new Error('Enter the pages to cover, e.g. 45-62, 80.');
+  const set = new Set();
+  for (const part of parts) {
+    const m = part.match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) throw new Error(`"${part}" isn't a page or range. Use e.g. 45-62, 80.`);
+    const a = Number(m[1]), b = Number(m[2] ?? m[1]);
+    if (b < a) throw new Error(`"${part}": the first page must come before the last.`);
+    if (a < 1 || b > max) throw new Error(`"${part}": pages must be between 1 and ${max}.`);
+    for (let i = a; i <= b; i++) set.add(i);
+  }
+  return [...set].sort((x, y) => x - y);
+}
+function fmtPages(pages) {
+  const out = [];
+  for (let i = 0; i < pages.length; i++) {
+    let j = i;
+    while (j + 1 < pages.length && pages[j + 1] === pages[j] + 1) j++;
+    out.push(i === j ? `${pages[i]}` : `${pages[i]}-${pages[j]}`);
+    i = j;
+  }
+  return out.join(', ');
+}
+
+async function totdView() {
+  setBar('Test of the Day', home);
+  const t = await getTotd();
+  const chs = (await allChapters()).filter(c => Array.isArray(c.pages));
+  const today = new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+  view.innerHTML = `
+    <div class="card">
+      <div class="qmeta">${esc(today)}</div>
+      <b>Revise any pages you like</b>
+      <div class="muted">Your last selection is filled in. Change the pages, topics or question count every time before you start.</div>
+      ${t.history.length ? `<div class="muted" style="margin-top:6px">${stats(t)}${t.lastRun ? ` · last run ${esc(new Date(t.lastRun).toLocaleDateString())}` : ''}</div>` : ''}
+    </div>
+    <form id="f">
+      <label for="pdf">Textbook PDF</label>
+      <input id="pdf" type="file" accept="application/pdf,.pdf">
+      <div class="muted" id="pdfInfo">${esc(await pdfInfoText())}</div>
+
+      <label for="pages">Pages to cover</label>
+      <input id="pages" value="${esc(t.pages)}" placeholder="e.g. 45-62, 80-84" autocomplete="off" inputmode="text" aria-describedby="pagesHelp">
+      <div class="muted" id="pagesHelp">PDF page positions (as shown by your PDF viewer). Separate ranges with commas.</div>
+      ${chs.length ? `<div class="chips" aria-label="Add a chapter's pages">${chs.map(c =>
+        `<button type="button" class="chip" data-p="${c.pages[0]}-${c.pages[1]}" title="${esc(c.title)}">+ Ch ${c.number} (${c.pages[0]}-${c.pages[1]})</button>`).join('')}
+        <button type="button" class="chip" id="clearPages">Clear</button></div>` : ''}
+
+      <label>Exam outline topics (optional)</label>
+      ${topicPicker(t.topics)}
+      <label for="gl">Test guideline (optional; auto-filled from your ticks)</label>
+      <textarea id="gl" placeholder="Leave blank to test the main concepts on those pages">${esc(t.guideline)}</textarea>
+
+      ${countPicker()}
+      <button class="primary" type="submit" id="startBtn">Start test</button>
+      <div class="status" id="status" aria-live="polite"></div>
+      ${t.history.length ? `<button class="secondary" type="button" id="resetBtn">Reset Test of the Day history</button>` : ''}
+    </form>`;
+  wirePicker();
+  const getCount = wireCount(n => { $('#startBtn').textContent = `Start test (${qWord(n)})`; });
+  const status = $('#status');
+  const setStatus = (msg, isErr = false) => { status.textContent = msg; status.className = 'status' + (isErr ? ' error' : ''); };
+  const pagesInp = $('#pages');
+
+  view.querySelectorAll('.chip[data-p]').forEach(b => b.addEventListener('click', () => {
+    const cur = pagesInp.value.trim().replace(/[,;]\s*$/, '');
+    pagesInp.value = cur ? `${cur}, ${b.dataset.p}` : b.dataset.p;
+  }));
+  $('#clearPages')?.addEventListener('click', () => { pagesInp.value = ''; pagesInp.focus(); });
+  $('#resetBtn')?.addEventListener('click', async () => {
+    if (!confirm('Clear answered-question history for Test of the Day?')) return;
+    t.history = []; await putMeta(t); totdView();
+  });
+  $('#pdf').addEventListener('change', async e => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatus('Opening PDF…');
+    try {
+      const { doc, saved } = await openPickedPdf(file);
+      $('#pdfInfo').textContent = `Using: ${file.name} (${doc.numPages} pages).`;
+      setStatus(saved ? '' : "Couldn't save the PDF on this device, so you'll need to pick it again next time.");
+    } catch (err) { setStatus('Could not open that PDF: ' + err.message, true); }
+  });
+
+  $('#f').addEventListener('submit', async e => {
+    e.preventDefault();
+    const btn = $('#startBtn');
+    let doc;
+    try { doc = await ensurePdf(setStatus); } catch (err) { return setStatus('Could not open the saved PDF: ' + err.message, true); }
+    if (!doc) return setStatus('Pick your textbook PDF first.', true);
+    let pages;
+    try { pages = parsePages(pagesInp.value, doc.numPages); } catch (err) { return setStatus(err.message, true); }
+    const count = getCount();
+    t.pages = fmtPages(pages);
+    t.topics = checkedTopics();
+    t.guideline = $('#gl').value.trim();
+    pagesInp.value = t.pages;
+    await putMeta(t);
+
+    btn.disabled = true;
+    let text;
+    try { text = await textForPages(doc, pages, (i, n) => setStatus(`Reading page ${i} of ${n}…`)); }
+    catch (err) { btn.disabled = false; return setStatus('Could not read those pages: ' + err.message, true); }
+    if (text.replace(/\[Page \d+\]/g, '').replace(/\s/g, '').length < 300) {
+      btn.disabled = false;
+      return setStatus('Almost no text found on those pages. They may be scanned images or figures only.', true);
+    }
+
+    const domains = [...new Set(t.topics.map(k => k.split('|')[0]))];
+    const mix = (domains.length ? domains : Object.keys(OUTLINE))
+      .map(d => OUTLINE[d].mix).reduce((a, m) => a.map((v, i) => v + m[i]), [0, 0, 0]);
+    const src = {
+      header: `TEST OF THE DAY (revision) — textbook pages ${t.pages}\nEXAM DOMAIN(S): ${domains.length ? domains.join(', ') : 'any; identify the relevant CSCS domain from the excerpt'}`,
+      guideline: t.guideline, mix, text, history: t.history,
+    };
+    runQuiz({
+      title: 'Test of the Day', back: totdView, backLabel: 'Back to Test of the Day', count,
+      source: () => src,
+      record: async entry => {
+        t.history = [...(t.history || []), entry].slice(-500);
+        t.lastRun = Date.now();
+        await putMeta(t);
+      },
+    });
+  });
 }
 
 // ---------- Settings ----------
@@ -649,8 +907,9 @@ function settingsView() {
       <label for="backup">Backup model (used if the main one is busy)</label>
       <input id="backup" autocapitalize="off" spellcheck="false" value="${esc(settings.backupModel)}" placeholder="e.g. a Flash-Lite model from AI Studio">
       <div class="muted">Optional. Copy another free model name from AI Studio.</div>
-      <label for="count">Questions per quiz (10–40)</label>
-      <input id="count" type="number" min="10" max="40" value="${settings.count}">
+      <label for="count">Default questions per quiz (1–40)</label>
+      <input id="count" type="number" min="1" max="40" value="${settings.count}">
+      <div class="muted">You can also change this every time you start a quiz.</div>
       <button class="primary" type="submit">Save</button>
       <button class="secondary" type="button" id="test">Test my key</button>
       <div class="status" id="status"></div>
@@ -660,7 +919,7 @@ function settingsView() {
     settings.apiKey = $('#key').value.trim();
     settings.model = $('#model').value.trim() || DEFAULTS.model;
     settings.backupModel = $('#backup').value.trim();
-    settings.count = Math.min(40, Math.max(10, parseInt($('#count').value, 10) || DEFAULTS.count));
+    settings.count = Math.min(MAX_Q, Math.max(MIN_Q, parseInt($('#count').value, 10) || DEFAULTS.count));
     $('#count').value = settings.count;
     saveSettings();
   };
