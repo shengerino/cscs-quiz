@@ -200,7 +200,7 @@ function wirePicker() {
 }
 const checkedTopics = () => [...view.querySelectorAll('input[name=topic]:checked')].map(i => i.value);
 
-const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '', count: 22 };
+const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '', count: 22, bankSize: 30 };
 const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('cscs-settings') || '{}'));
 const saveSettings = () => localStorage.setItem('cscs-settings', JSON.stringify(settings));
 
@@ -244,6 +244,22 @@ async function store(name, mode) { return (await db()).transaction(name, mode).o
 async function os(mode) { return store('chapters', mode); }
 async function getMeta(id) { return req((await store('meta', 'readonly')).get(id)); }
 async function putMeta(rec) { return req((await store('meta', 'readwrite')).put(rec)); }
+// Read-modify-write in ONE transaction, so background question-making never overwrites your answers.
+// fn(record) must be synchronous; return the record to save it, or null to skip.
+async function updateRec(name, key, fn) {
+  const s = await store(name, 'readwrite');
+  return new Promise((res, rej) => {
+    const g = s.get(key);
+    g.onerror = () => rej(g.error);
+    g.onsuccess = () => {
+      const rec = fn(g.result);
+      if (!rec) return res(null);
+      const p = s.put(rec);
+      p.onsuccess = () => res(rec);
+      p.onerror = () => rej(p.error);
+    };
+  });
+}
 async function getTotd() {
   return Object.assign({ id: 'totd', pages: '', topics: [], guideline: '', history: [], lastRun: null }, await getMeta('totd') || {});
 }
@@ -330,16 +346,18 @@ async function chapterView(id) {
     </div>
     <div class="card"><b>Test guideline</b><div class="muted" style="white-space:pre-wrap;margin-top:6px">${esc(c.guideline || '(none added)')}</div></div>
     <div class="card">${countPicker()}
-      <button type="button" class="primary" id="startBtn">Start quiz</button></div>
+      <button type="button" class="primary" id="startBtn">Start quiz</button>
+      <div class="muted center" id="bankInfo" data-key="ch:${c.id}" aria-live="polite" style="margin-top:8px"></div></div>
     <button type="button" class="secondary" id="editBtn">Edit guideline / title</button>
     <button type="button" class="secondary" id="resetBtn">Reset question history</button>
     <button type="button" class="danger" id="delBtn">Delete chapter</button>`;
   const getCount = wireCount(n => { $('#startBtn').textContent = `Start quiz (${qWord(n)})`; });
   $('#startBtn').addEventListener('click', () => quizView(c.id, getCount()));
+  watchBank(chapterPool(c.id));
   $('#editBtn').addEventListener('click', () => editChapterView(c));
   $('#resetBtn').addEventListener('click', async () => {
     if (!confirm('Clear answered-question history for this chapter?')) return;
-    c.history = []; await putChapter(c); chapterView(c.id);
+    await updateRec('chapters', c.id, r => r ? (r.history = [], r) : null); chapterView(c.id);
   });
   $('#delBtn').addEventListener('click', async () => {
     if (!confirm(`Delete "${c.title}"?`)) return;
@@ -363,12 +381,15 @@ function editChapterView(c) {
   wirePicker();
   $('#f').addEventListener('submit', async e => {
     e.preventDefault();
-    c.topics = checkedTopics();
-    c.number = Math.max(1, parseInt($('#num').value, 10) || 1);
-    c.domain = $('#dom').value;
-    c.title = $('#ttl').value.trim() || c.title;
-    c.guideline = $('#gl').value.trim();
-    await putChapter(c); chapterView(c.id);
+    const topics = checkedTopics(), number = Math.max(1, parseInt($('#num').value, 10) || 1);
+    const domain = $('#dom').value, title = $('#ttl').value.trim() || c.title, guideline = $('#gl').value.trim();
+    await updateRec('chapters', c.id, r => {
+      if (!r) return null;
+      // Saved questions were written for the old guideline, so make fresh ones.
+      if (r.guideline !== guideline || r.domain !== domain || r.title !== title) r.bank = [];
+      return Object.assign(r, { topics, number, domain, title, guideline });
+    });
+    chapterView(c.id);
   });
 }
 
@@ -559,7 +580,7 @@ function cleanQuestions(qs, avoid) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let onRetry = null; // optional UI hook
-async function callGemini(body) {
+async function callGemini(body, notify = onRetry) {
   const models = [settings.model, settings.backupModel].filter((m, i, a) => m && a.indexOf(m) === i);
   const waits = [3000, 8000, 15000];
   let lastErr;
@@ -570,12 +591,12 @@ async function callGemini(body) {
         lastErr = err;
         if (!err.busy) throw err;
         if (attempt < waits.length) {
-          onRetry?.(`Google's servers are busy. Retrying ${model} in ${waits[attempt] / 1000}s (attempt ${attempt + 2} of ${waits.length + 1})…`);
+          notify?.(`Google's servers are busy. Retrying ${model} in ${waits[attempt] / 1000}s (attempt ${attempt + 2} of ${waits.length + 1})…`);
           await sleep(waits[attempt]);
         }
       }
     }
-    if (model !== models[models.length - 1]) onRetry?.(`${model} is still busy. Switching to backup model ${models[models.length - 1]}…`);
+    if (model !== models[models.length - 1]) notify?.(`${model} is still busy. Switching to backup model ${models[models.length - 1]}…`);
   }
   throw new Error(lastErr.message + (settings.backupModel ? '' : ' Tip: add a backup model in Settings.'));
 }
@@ -617,7 +638,7 @@ function mixLine(m, n) {
 }
 
 // src = { header, guideline, mix, text, history }
-async function generateQuiz(src, n) {
+async function generateQuiz(src, n, notify) {
   const avoid = (src.history || []).slice(-80).map(h => h.stem);
   const prompt = `${src.header}
 
@@ -655,7 +676,7 @@ ${randomExcerpt(src.text, 40000)}`;
       temperature: 1.0,
       maxOutputTokens: 32768,
     },
-  });
+  }, notify);
   let parsed;
   try { parsed = JSON.parse(text); }
   catch {
@@ -668,57 +689,186 @@ ${randomExcerpt(src.text, 40000)}`;
   return qs.slice(0, n);
 }
 
-// ---------- Quiz ----------
+// ---------- Question bank ----------
+// Questions are made in small batches in the background and kept on this device,
+// so a quiz can start instantly (and even while Google's servers are busy).
+const BATCH = 8, FIRST_BATCH = 5;
+const bankTarget = () => Math.max(0, Math.min(60, settings.bankSize ?? DEFAULTS.bankSize));
+const noop = () => {};
+
+// A pool = one place questions come from (a chapter, or Test of the Day).
+// { key, source(): {src, bank} | null, update(fn), accept(rec) }
 function chapterSource(c) {
   return { header: `CHAPTER ${c.number}: ${c.title}\nEXAM DOMAIN: ${c.domain}`,
     guideline: c.guideline, mix: OUTLINE[c.domain]?.mix, text: c.text, history: c.history };
 }
+function chapterPool(id) {
+  return {
+    key: 'ch:' + id,
+    async source() { const c = await getChapter(id); return c ? { src: chapterSource(c), bank: c.bank || [] } : null; },
+    update: fn => updateRec('chapters', id, r => r ? fn(r) : null),
+    accept: () => true,
+  };
+}
+function totdPool(sig) {
+  const accept = r => !!r.src && r.bankSig === sig;
+  return {
+    key: 'totd',
+    async source() {
+      const t = await getTotd();
+      return accept(t) ? { src: { ...t.src, history: t.history }, bank: t.bank || [] } : null;
+    },
+    update: fn => updateRec('meta', 'totd', r => fn(Object.assign({ id: 'totd', history: [], bank: [] }, r || {}))),
+    accept,
+  };
+}
 
+async function bankCount(pool) { return (await pool.source())?.bank.length || 0; }
+
+async function takeFromBank(pool, n) {
+  let got = [];
+  if (n <= 0) return got;
+  await pool.update(r => {
+    if (!pool.accept(r) || !r.bank?.length) return null;
+    got = r.bank.slice(0, n);
+    r.bank = r.bank.slice(n);
+    return r;
+  });
+  return got;
+}
+
+// One background worker per pool. Listeners get {type:'batch'|'error'|'done', err}.
+const workers = new Map();
+function fillBank(pool, { quickFirst = false, minTarget = 0 } = {}) {
+  let w = workers.get(pool.key);
+  if (w) { w.minTarget = Math.max(w.minTarget, minTarget); return w; }
+  if (!settings.apiKey) return null;
+  w = { listeners: new Set(), notify: noop, minTarget };
+  const emit = async ev => { for (const f of [...w.listeners]) { try { await f(ev); } catch {} } };
+  workers.set(pool.key, w);
+  w.promise = (async () => {
+    let quick = quickFirst;
+    try {
+      for (let guard = 0; guard < 15; guard++) {
+        const s = await pool.source();
+        const target = Math.max(bankTarget(), w.minTarget);
+        if (!s || s.bank.length >= target) break;
+        const n = quick ? FIRST_BATCH : Math.min(BATCH, Math.max(FIRST_BATCH, target - s.bank.length));
+        quick = false;
+        // Avoid repeats of both answered questions and ones already waiting in the bank.
+        const src = { ...s.src, history: [...(s.src.history || []), ...s.bank.map(q => ({ stem: q.stem }))] };
+        const qs = await generateQuiz(src, n, msg => w.notify(msg));
+        const saved = await pool.update(r => pool.accept(r) ? (r.bank = [...(r.bank || []), ...qs], r) : null);
+        if (!saved) break; // pages/guideline changed meanwhile
+        w.minTarget = 0;
+        await emit({ type: 'batch' });
+      }
+    } catch (err) {
+      await emit({ type: 'error', err });
+    } finally {
+      workers.delete(pool.key);
+      await emit({ type: 'done' });
+    }
+  })();
+  return w;
+}
+
+function bankLabel(n) {
+  return n ? `⚡ ${qWord(n)} ready to start instantly` : (settings.apiKey && bankTarget() ? 'Preparing questions in the background…' : 'No questions saved yet');
+}
+// Keeps a "#bankInfo" label live while that pool's worker adds batches.
+function watchBank(pool) {
+  const show = async () => {
+    const el = $('#bankInfo');
+    if (el && el.dataset.key === pool.key) el.textContent = bankLabel(await bankCount(pool));
+  };
+  const w = bankTarget() ? fillBank(pool) : null;
+  w?.listeners.add(async ev => { if (ev.type === 'batch' || ev.type === 'done') await show(); });
+  show();
+}
+
+// ---------- Quiz ----------
 async function quizView(id, count = settings.count) {
   const c = await getChapter(id);
   if (!c) return home();
+  const pool = chapterPool(id);
   runQuiz({
-    title: `Ch ${c.number} Quiz`, back: () => chapterView(id), backLabel: 'Back to chapter', count,
-    source: () => chapterSource(c),
-    record: async entry => { c.history = [...(c.history || []), entry].slice(-500); await putChapter(c); },
+    title: `Ch ${c.number} Quiz`, back: () => chapterView(id), backLabel: 'Back to chapter', count, pool,
+    record: entry => pool.update(r => { r.history = [...(r.history || []), entry].slice(-500); return r; }),
   });
 }
 
-// opts = { title, back, backLabel, count, source(): src, record(entry) }
+// opts = { title, back, backLabel, count, pool, record(entry) }
 async function runQuiz(opts) {
-  const { title, back, backLabel, count, source, record } = opts;
+  const { title, back, backLabel, count, pool, record } = opts;
   setBar(title, back);
-  if (!settings.apiKey) {
-    view.innerHTML = `<div class="card warn">Add your Gemini API key in Settings first.</div>
-      <button type="button" class="primary" id="goSet">Open Settings</button>`;
-    $('#goSet').addEventListener('click', settingsView);
-    return;
+  const token = {}; runQuiz.current = token;
+  const live = () => runQuiz.current === token;
+
+  const qs = await takeFromBank(pool, count);
+  let need = count - qs.length, finished = false, failure = null, waiter = null;
+  const wake = () => { const f = waiter; waiter = null; f?.(); };
+
+  if (need > 0) {
+    const w = fillBank(pool, { quickFirst: qs.length === 0, minTarget: need });
+    if (!w) {
+      finished = true;
+      failure = new Error(settings.apiKey ? 'No saved questions left.' : 'Add your Gemini API key in Settings to make new questions.');
+    } else {
+      w.notify = msg => { if (live()) { const p = view.querySelector('.center.muted'); if (p) p.textContent = msg; } };
+      const onEv = async ev => {
+        if (ev.type === 'batch' && need > 0) {
+          const more = await takeFromBank(pool, need);
+          qs.push(...more); need -= more.length;
+        }
+        if (ev.type === 'error') failure = ev.err;
+        if (ev.type === 'done') finished = true;
+        if (need <= 0 || ev.type === 'done') w.listeners.delete(onEv);
+        wake();
+      };
+      w.listeners.add(onEv);
+    }
+  } else {
+    fillBank(pool); // quietly top the bank back up for next time
   }
-  view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted">Writing ${qWord(count)}…<br>This can take 20–60 seconds.</p>`;
-  let qs;
-  onRetry = msg => { const p = view.querySelector('.center.muted'); if (p) p.textContent = msg; };
-  try { qs = await generateQuiz(source(), count); }
-  catch (err) {
-    onRetry = null;
-    view.innerHTML = `<div class="card"><b>Couldn't generate the quiz</b><p class="error">${esc(err.message)}</p></div>
-      <button type="button" class="primary" id="retry">Try again</button>`;
-    $('#retry').addEventListener('click', () => runQuiz(opts));
-    return;
+  const pending = () => need > 0 && !finished;
+
+  if (!qs.length) {
+    view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted" aria-live="polite">Writing the first ${qWord(Math.min(FIRST_BATCH, count))}…<br>Usually 5–20 seconds. The rest load while you answer.</p>`;
+    while (!qs.length && pending()) await new Promise(r => { waiter = r; });
+    if (!live()) return;
+    if (!qs.length) {
+      const key = !settings.apiKey;
+      view.innerHTML = `<div class="card ${key ? 'warn' : ''}"><b>Couldn't load questions</b><p class="error">${esc(failure?.message || 'Unknown error.')}</p></div>
+        <button type="button" class="primary" id="retry">${key ? 'Open Settings' : 'Try again'}</button>`;
+      $('#retry').addEventListener('click', () => key ? settingsView() : runQuiz(opts));
+      return;
+    }
   }
-  onRetry = null;
 
   let idx = 0, score = 0;
   const missed = [];
+  const total = () => qs.length + (pending() ? need : 0);
 
   function renderQ() {
     const q = qs[idx];
     view.innerHTML = `
-      <div class="progress"><div style="width:${(idx / qs.length) * 100}%"></div></div>
-      <div class="qmeta">Question ${idx + 1} of ${qs.length} · ${esc(q.cognitiveLevel || '')} · ${esc(q.subtopic || '')}</div>
+      <div class="progress"><div style="width:${(idx / total()) * 100}%"></div></div>
+      <div class="qmeta">Question ${idx + 1} of ${total()} · ${esc(q.cognitiveLevel || '')} · ${esc(q.subtopic || '')}</div>
       <p class="stem">${esc(q.stem)}</p>
       ${q.options.map((o, i) => `<button type="button" class="opt" data-i="${i}"><b>${'ABCD'[i]}</b><span>${esc(o)}</span></button>`).join('')}
       <div id="after"></div>`;
     view.querySelectorAll('.opt').forEach(b => b.addEventListener('click', () => answer(Number(b.dataset.i))));
+  }
+
+  async function next() {
+    idx++;
+    if (idx >= qs.length && pending()) {
+      view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted" aria-live="polite">Loading the next questions…</p>`;
+      while (idx >= qs.length && pending()) await new Promise(r => { waiter = r; });
+      if (!live()) return;
+    }
+    idx < qs.length ? renderQ() : renderEnd();
   }
 
   async function answer(i) {
@@ -731,21 +881,25 @@ async function runQuiz(opts) {
       else if (bi === i) b.classList.add('wrong');
     });
     if (correct) score++; else missed.push({ q, picked: i });
+    const last = idx + 1 >= qs.length && !pending();
     $('#after').innerHTML = `
       <div class="explain"><b>${correct ? 'Correct.' : 'Not quite.'}</b> ${esc(q.explanation)}</div>
-      <button type="button" class="primary" id="next">${idx + 1 < qs.length ? 'Next' : 'See score'}</button>`;
-    $('#next').addEventListener('click', () => { idx++; idx < qs.length ? renderQ() : renderEnd(); });
+      <button type="button" class="primary" id="next">${last ? 'See score' : 'Next'}</button>`;
+    $('#next').addEventListener('click', next);
     $('#next').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     await record({ stem: q.stem, correct, subtopic: q.subtopic, t: Date.now() });
   }
 
   function renderEnd() {
-    const pct = Math.round(score * 100 / qs.length);
+    const n = idx;
+    const pct = Math.round(score * 100 / n);
+    const short = n < count;
     view.innerHTML = `
       <div class="card center">
-        <div class="score">${score} / ${qs.length}</div>
+        <div class="score">${score} / ${n}</div>
         <div class="muted">${pct}% · CSCS pass mark is a scaled score of 70</div>
       </div>
+      ${short ? `<div class="card warn">Only ${qWord(n)} of ${count} could be loaded${failure ? `: ${esc(failure.message)}` : '.'}</div>` : ''}
       <button type="button" class="primary" id="again">New quiz (${qWord(count)})</button>
       <button type="button" class="secondary" id="done">${esc(backLabel)}</button>
       ${missed.length ? `<h2>Review what you missed</h2>` + missed.map(({ q, picked }) => `
@@ -758,6 +912,7 @@ async function runQuiz(opts) {
         </div>`).join('') : ''}`;
     $('#again').addEventListener('click', () => runQuiz(opts));
     $('#done').addEventListener('click', back);
+    fillBank(pool);
   }
 
   renderQ();
@@ -821,6 +976,7 @@ async function totdView() {
 
       ${countPicker()}
       <button class="primary" type="submit" id="startBtn">Start test</button>
+      <div class="muted center" id="bankInfo" data-key="totd" aria-live="polite"></div>
       <div class="status" id="status" aria-live="polite"></div>
       ${t.history.length ? `<button class="secondary" type="button" id="resetBtn">Reset Test of the Day history</button>` : ''}
     </form>`;
@@ -829,6 +985,19 @@ async function totdView() {
   const status = $('#status');
   const setStatus = (msg, isErr = false) => { status.textContent = msg; status.className = 'status' + (isErr ? ' error' : ''); };
   const pagesInp = $('#pages');
+  const sigOf = (pages, topics, guideline) => JSON.stringify([pages, [...topics].sort(), guideline]);
+  if (t.bankSig) watchBank(totdPool(t.bankSig));
+  const bankNote = () => {
+    const el = $('#bankInfo');
+    if (!t.bankSig || !el) return;
+    let pages = pagesInp.value.trim();
+    try { pages = fmtPages(parsePages(pages, 1e6)); } catch {}
+    if (sigOf(pages, checkedTopics(), $('#gl').value.trim()) !== t.bankSig)
+      el.textContent = 'New selection: the first questions take a few seconds.';
+    else watchBank(totdPool(t.bankSig));
+  };
+  view.querySelector('#f').addEventListener('input', bankNote);
+  view.querySelector('#f').addEventListener('change', bankNote);
 
   view.querySelectorAll('.chip[data-p]').forEach(b => b.addEventListener('click', () => {
     const cur = pagesInp.value.trim().replace(/[,;]\s*$/, '');
@@ -837,7 +1006,7 @@ async function totdView() {
   $('#clearPages')?.addEventListener('click', () => { pagesInp.value = ''; pagesInp.focus(); });
   $('#resetBtn')?.addEventListener('click', async () => {
     if (!confirm('Clear answered-question history for Test of the Day?')) return;
-    t.history = []; await putMeta(t); totdView();
+    await updateRec('meta', 'totd', r => r ? (r.history = [], r) : null); totdView();
   });
   $('#pdf').addEventListener('change', async e => {
     const file = e.target.files?.[0];
@@ -863,7 +1032,19 @@ async function totdView() {
     t.topics = checkedTopics();
     t.guideline = $('#gl').value.trim();
     pagesInp.value = t.pages;
-    await putMeta(t);
+    const sig = sigOf(t.pages, t.topics, t.guideline);
+    const pool = totdPool(sig);
+    const totdRun = () => runQuiz({
+      title: 'Test of the Day', back: totdView, backLabel: 'Back to Test of the Day', count, pool,
+      record: entry => pool.update(r => { r.history = [...(r.history || []), entry].slice(-500); r.lastRun = Date.now(); return r; }),
+    });
+    // Same pages as last time and questions already saved: skip reading the PDF entirely.
+    const cur = await getTotd();
+    if (cur.bankSig === sig && cur.src) {
+      await updateRec('meta', 'totd', r => Object.assign(r, { pages: t.pages, topics: t.topics, guideline: t.guideline }));
+      return totdRun();
+    }
+    await updateRec('meta', 'totd', r => Object.assign(r || { id: 'totd', history: [] }, { pages: t.pages, topics: t.topics, guideline: t.guideline }));
 
     btn.disabled = true;
     let text;
@@ -879,17 +1060,11 @@ async function totdView() {
       .map(d => OUTLINE[d].mix).reduce((a, m) => a.map((v, i) => v + m[i]), [0, 0, 0]);
     const src = {
       header: `TEST OF THE DAY (revision) — textbook pages ${t.pages}\nEXAM DOMAIN(S): ${domains.length ? domains.join(', ') : 'any; identify the relevant CSCS domain from the excerpt'}`,
-      guideline: t.guideline, mix, text, history: t.history,
+      guideline: t.guideline, mix, text,
     };
-    runQuiz({
-      title: 'Test of the Day', back: totdView, backLabel: 'Back to Test of the Day', count,
-      source: () => src,
-      record: async entry => {
-        t.history = [...(t.history || []), entry].slice(-500);
-        t.lastRun = Date.now();
-        await putMeta(t);
-      },
-    });
+    // New selection: save its text and start a fresh question bank for it.
+    await updateRec('meta', 'totd', r => Object.assign(r, { src, bankSig: sig, bank: [] }));
+    totdRun();
   });
 }
 
@@ -910,6 +1085,9 @@ function settingsView() {
       <label for="count">Default questions per quiz (1–40)</label>
       <input id="count" type="number" min="1" max="40" value="${settings.count}">
       <div class="muted">You can also change this every time you start a quiz.</div>
+      <label for="bank">Questions to keep ready per chapter (0–60)</label>
+      <input id="bank" type="number" min="0" max="60" value="${bankTarget()}">
+      <div class="muted">Made in the background and saved on this device, so quizzes start instantly and still work when Google is busy. 0 turns this off (uses less of your free quota).</div>
       <button class="primary" type="submit">Save</button>
       <button class="secondary" type="button" id="test">Test my key</button>
       <div class="status" id="status"></div>
@@ -921,6 +1099,9 @@ function settingsView() {
     settings.backupModel = $('#backup').value.trim();
     settings.count = Math.min(MAX_Q, Math.max(MIN_Q, parseInt($('#count').value, 10) || DEFAULTS.count));
     $('#count').value = settings.count;
+    const b = parseInt($('#bank').value, 10);
+    settings.bankSize = Number.isFinite(b) ? Math.min(60, Math.max(0, b)) : DEFAULTS.bankSize;
+    $('#bank').value = settings.bankSize;
     saveSettings();
   };
   $('#f').addEventListener('submit', e => { e.preventDefault(); read(); status.className = 'status'; status.textContent = 'Saved.'; });
