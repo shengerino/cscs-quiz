@@ -200,7 +200,7 @@ function wirePicker() {
 }
 const checkedTopics = () => [...view.querySelectorAll('input[name=topic]:checked')].map(i => i.value);
 
-const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '', count: 22, bankSize: 30 };
+const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '', count: 22, bankSize: 30, libSize: 80 };
 const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('cscs-settings') || '{}'));
 const saveSettings = () => localStorage.setItem('cscs-settings', JSON.stringify(settings));
 
@@ -228,12 +228,13 @@ const norm = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
 let dbPromise;
 function db() {
   return dbPromise ??= new Promise((res, rej) => {
-    const r = indexedDB.open('cscs-quiz', 2);
+    const r = indexedDB.open('cscs-quiz', 3);
     r.onupgradeneeded = () => {
       const d = r.result;
       if (!d.objectStoreNames.contains('chapters')) d.createObjectStore('chapters', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'id' });   // textbook PDF, Test of the Day
       if (!d.objectStoreNames.contains('pages')) d.createObjectStore('pages', { keyPath: 'key' }); // cached page text
+      if (!d.objectStoreNames.contains('library')) d.createObjectStore('library', { keyPath: 'id' }); // offline question bank
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
@@ -347,12 +348,16 @@ async function chapterView(id) {
     <div class="card"><b>Test guideline</b><div class="muted" style="white-space:pre-wrap;margin-top:6px">${esc(c.guideline || '(none added)')}</div></div>
     <div class="card">${countPicker()}
       <button type="button" class="primary" id="startBtn">Start quiz</button>
-      <div class="muted center" id="bankInfo" data-key="ch:${c.id}" aria-live="polite" style="margin-top:8px"></div></div>
+      <div class="muted center" id="bankInfo" data-key="ch:${c.id}" aria-live="polite" style="margin-top:8px"></div>
+      <button type="button" class="secondary" id="reviewBtn">📚 Offline mix</button>
+      <div class="muted center" id="libInfo" aria-live="polite"></div></div>
     <button type="button" class="secondary" id="editBtn">Edit guideline / title</button>
     <button type="button" class="secondary" id="resetBtn">Reset question history</button>
     <button type="button" class="danger" id="delBtn">Delete chapter</button>`;
   const getCount = wireCount(n => { $('#startBtn').textContent = `Start quiz (${qWord(n)})`; });
   $('#startBtn').addEventListener('click', () => quizView(c.id, getCount()));
+  $('#reviewBtn').addEventListener('click', () => startOffline(chapterOpts(c, getCount())));
+  showLib(chapterScope(c.id));
   watchBank(chapterPool(c.id));
   $('#editBtn').addEventListener('click', () => editChapterView(c));
   $('#resetBtn').addEventListener('click', async () => {
@@ -573,52 +578,80 @@ function cleanQuestions(qs, avoid) {
     seen.add(key);
     const correct = q.options[ai];
     const options = shuffle([...q.options]);
-    out.push({ ...q, options, answerIndex: options.indexOf(correct) });
+    const strs = a => (Array.isArray(a) ? a : []).filter(x => typeof x === 'string' && x.trim()).map(x => x.trim());
+    const taken = new Set(q.options.map(norm));
+    const altStems = strs(q.altStems).filter(x => norm(x) !== key).slice(0, 3);
+    const extraDistractors = strs(q.extraDistractors).filter(x => { const k = norm(x); if (!k || taken.has(k)) return false; taken.add(k); return true; }).slice(0, 4);
+    const sp = Number(q.sourcePage);
+    out.push({ ...q, options, answerIndex: options.indexOf(correct), altStems, extraDistractors,
+      sourcePage: Number.isInteger(sp) && sp > 0 ? sp : 0, _lib: key });
   }
   return out;
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let onRetry = null; // optional UI hook
+// Backup models: one or more names, separated by commas.
+const backupList = () => String(settings.backupModel || '').split(/[,\n]/).map(x => x.trim()).filter(Boolean);
+// Rotates through main + backup models each round (a different model is often free when one is busy),
+// then waits with exponential backoff + random jitter before the next round.
 async function callGemini(body, notify = onRetry) {
-  const models = [settings.model, settings.backupModel].filter((m, i, a) => m && a.indexOf(m) === i);
-  const waits = [3000, 8000, 15000];
+  let models = [settings.model, ...backupList()].filter((m, i, a) => m && a.indexOf(m) === i);
+  const rounds = [0, 4000, 10000, 20000, 40000];
   let lastErr;
-  for (const model of models) {
-    for (let attempt = 0; attempt <= waits.length; attempt++) {
+  for (let r = 0; r < rounds.length && models.length; r++) {
+    if (rounds[r]) {
+      const wait = rounds[r] + Math.round(Math.random() * 2000);
+      notify?.(`Google's servers are busy. Trying again in ${Math.round(wait / 1000)}s (round ${r + 1} of ${rounds.length})…`);
+      await sleep(wait);
+    }
+    for (const model of [...models]) {
       try { return await callGeminiOnce(body, model); }
       catch (err) {
         lastErr = err;
+        if (err.skipModel && models.length > 1) { models = models.filter(m => m !== model); notify?.(`${model}: ${err.short}. Using the other model(s)…`); continue; }
         if (!err.busy) throw err;
-        if (attempt < waits.length) {
-          notify?.(`Google's servers are busy. Retrying ${model} in ${waits[attempt] / 1000}s (attempt ${attempt + 2} of ${waits.length + 1})…`);
-          await sleep(waits[attempt]);
-        }
+        if (models.length > 1) notify?.(`${model} is busy. Trying the next model…`);
       }
     }
-    if (model !== models[models.length - 1]) notify?.(`${model} is still busy. Switching to backup model ${models[models.length - 1]}…`);
   }
-  throw new Error(lastErr.message + (settings.backupModel ? '' : ' Tip: add a backup model in Settings.'));
+  throw new Error(lastErr.message + (backupList().length ? '' : ' Tip: add backup models in Settings.'));
 }
 
+const REQUEST_TIMEOUT = 120000;
 async function callGeminiOnce(body, model) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   let r;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT);
   try {
     r = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.apiKey },
       body: JSON.stringify(body),
+      signal: ctrl.signal,
     });
-  } catch {
+  } catch (err) {
+    clearTimeout(timer);
+    if (err?.name === 'AbortError') {
+      const e = new Error(`Google took too long to answer (${model}). The servers are probably busy.`);
+      e.busy = true; throw e;
+    }
     throw new Error('Network error. Check your internet connection.');
   }
   const data = await r.json().catch(() => ({}));
+  clearTimeout(timer);
   if (!r.ok) {
     const msg = data?.error?.message || `HTTP ${r.status}`;
-    if (r.status === 429) throw new Error('Free-tier limit reached. Wait a minute and try again. (' + msg + ')');
-    if (r.status === 404) throw new Error(`Model "${model}" not found. Change the model name in Settings. (${msg})`);
-    if (r.status === 503 || r.status === 500 || /overloaded|high demand|unavailable/i.test(msg)) {
+    if (r.status === 429) {
+      const e = new Error('Free-tier limit reached. Wait a minute and try again. (' + msg + ')');
+      e.skipModel = true; e.short = 'free-tier limit reached'; throw e;
+    }
+    if (r.status === 404) {
+      const e = new Error(`Model "${model}" not found. Change the model name in Settings. (${msg})`);
+      e.skipModel = true; e.short = 'model not found'; throw e;
+    }
+    if (r.status === 503 || r.status === 500 || r.status === 504 || /overloaded|high demand|unavailable|deadline/i.test(msg)) {
       const e = new Error(`Google's servers are overloaded right now (${model}). Try again in a few minutes.`);
       e.busy = true; throw e;
     }
@@ -649,6 +682,11 @@ ${mixLine(src.mix, n)}
 Spread questions across ALL listed guideline items.
 
 Write exactly ${qWord(n)} (NEW multiple-choice).
+For EVERY question also give (these build an offline practice bank that remixes questions):
+- altStems: 2 alternative versions of the stem that test the same concept and have the SAME correct option: one reworded, one recast as a different realistic athlete/coaching scenario. All four original options must still make sense, and the correct option must remain the single best answer.
+- extraDistractors: 3 more plausible but definitely wrong options in the same style and length as the others.
+- sourcePage: the [Page N] number where the answer is found, or 0 if there are no page markers.
+Keep the explanation general enough to fit every stem version.
 Do NOT repeat or closely paraphrase any of these previously asked questions:
 ${avoid.length ? avoid.map(s => '- ' + s).join('\n') : '(none yet)'}
 
@@ -664,8 +702,11 @@ ${randomExcerpt(src.text, 40000)}`;
       explanation: { type: 'STRING' },
       cognitiveLevel: { type: 'STRING', enum: ['recall', 'application', 'analysis'] },
       subtopic: { type: 'STRING' },
+      altStems: { type: 'ARRAY', items: { type: 'STRING' } },
+      extraDistractors: { type: 'ARRAY', items: { type: 'STRING' } },
+      sourcePage: { type: 'INTEGER' },
     },
-    required: ['stem', 'options', 'answerIndex', 'explanation', 'cognitiveLevel', 'subtopic'],
+    required: ['stem', 'options', 'answerIndex', 'explanation', 'cognitiveLevel', 'subtopic', 'altStems', 'extraDistractors'],
   };
   const { text, finishReason } = await callGemini({
     systemInstruction: { parts: [{ text: SYSTEM }] },
@@ -708,6 +749,8 @@ function chapterPool(id) {
     async source() { const c = await getChapter(id); return c ? { src: chapterSource(c), bank: c.bank || [] } : null; },
     update: fn => updateRec('chapters', id, r => r ? fn(r) : null),
     accept: () => true,
+    libMeta: async () => ({ chapterId: id }),
+    scope: () => chapterScope(id),
   };
 }
 function totdPool(sig) {
@@ -720,6 +763,8 @@ function totdPool(sig) {
     },
     update: fn => updateRec('meta', 'totd', r => fn(Object.assign({ id: 'totd', history: [], bank: [] }, r || {}))),
     accept,
+    libMeta: async () => ({ pages: pagesOf((await getTotd()).pages) }),
+    scope: async () => pagesScope(pagesOf((await getTotd()).pages)),
   };
 }
 
@@ -759,6 +804,7 @@ function fillBank(pool, { quickFirst = false, minTarget = 0 } = {}) {
         const src = { ...s.src, history: [...(s.src.history || []), ...s.bank.map(q => ({ stem: q.stem }))] };
         const qs = await generateQuiz(src, n, msg => w.notify(msg));
         const saved = await pool.update(r => pool.accept(r) ? (r.bank = [...(r.bank || []), ...qs], r) : null);
+        await libAdd(await pool.libMeta(), qs).catch(() => {});
         if (!saved) break; // pages/guideline changed meanwhile
         w.minTarget = 0;
         await emit({ type: 'batch' });
@@ -773,6 +819,10 @@ function fillBank(pool, { quickFirst = false, minTarget = 0 } = {}) {
   return w;
 }
 
+async function showLib(scope) {
+  const n = await libCount(scope), el = $('#libInfo');
+  if (el) el.textContent = n ? `${n} question${n === 1 ? '' : 's'} saved for offline practice, remixed each time` : 'Offline bank is empty for now. It fills while you are online.';
+}
 function bankLabel(n) {
   return n ? `⚡ ${qWord(n)} ready to start instantly` : (settings.apiKey && bankTarget() ? 'Preparing questions in the background…' : 'No questions saved yet');
 }
@@ -781,35 +831,135 @@ function watchBank(pool) {
   const show = async () => {
     const el = $('#bankInfo');
     if (el && el.dataset.key === pool.key) el.textContent = bankLabel(await bankCount(pool));
+    if (pool.key.startsWith('ch:') && $('#libInfo')) showLib(pool.scope());
   };
   const w = bankTarget() ? fillBank(pool) : null;
   w?.listeners.add(async ev => { if (ev.type === 'batch' || ev.type === 'done') await show(); });
   show();
 }
 
+// ---------- Offline question bank ("library") ----------
+// Every question the AI writes is kept here for good, with extra stem versions and extra wrong options.
+// Offline (or when Google is busy) quizzes are built from it, remixing the stem, the distractors and the order,
+// favouring questions you've got wrong, haven't seen yet, or haven't seen for a while.
+const savedQ = q => ({ stem: q.stem, options: q.options, answerIndex: q.answerIndex,
+  explanation: q.explanation, cognitiveLevel: q.cognitiveLevel, subtopic: q.subtopic });
+const baseQ = q => ({ ...savedQ(q), altStems: q.altStems || [], extraDistractors: q.extraDistractors || [] });
+const libTarget = () => Math.max(0, Math.min(300, settings.libSize ?? DEFAULTS.libSize));
+const pagesOf = str => { try { return str ? parsePages(str, 1e6) : []; } catch { return []; } };
+const isOnline = () => navigator.onLine !== false;
+
+async function libAll() { return req((await store('library', 'readonly')).getAll()); }
+async function libAdd(meta, qs) {
+  const s = await store('library', 'readwrite');
+  await Promise.all(qs.map(q => new Promise(res => {
+    const id = q._lib || norm(q.stem);
+    const g = s.get(id);
+    g.onsuccess = () => {
+      const old = g.result;
+      const pages = meta.pages || [];
+      const page = q.sourcePage && (!pages.length || pages.includes(q.sourcePage)) ? q.sourcePage : 0;
+      const e = old ? { ...old, q: { ...old.q, ...(q.altStems?.length ? { altStems: q.altStems } : {}), ...(q.extraDistractors?.length ? { extraDistractors: q.extraDistractors } : {}) } }
+        : { id, q: baseQ(q), seen: 0, wrong: 0, lastSeen: 0, added: Date.now() };
+      if (meta.chapterId) e.chapterId = e.chapterId || meta.chapterId;
+      if (page) e.page = e.page || page;
+      if (pages.length && !e.page && !e.pages) e.pages = [pages[0], pages[pages.length - 1]];
+      const p = s.put(e); p.onsuccess = p.onerror = () => res();
+    };
+    g.onerror = () => res();
+  })));
+}
+async function libMark(id, correct) {
+  if (!id) return;
+  await updateRec('library', id, e => e ? Object.assign(e, { seen: e.seen + 1, wrong: e.wrong + (correct ? 0 : 1), lastSeen: Date.now() }) : null);
+}
+// Scopes: which library questions belong to a chapter / a set of pages.
+async function chapterScope(id) {
+  const c = await getChapter(id);
+  const [a, b] = c?.pages || [0, -1];
+  return e => e.chapterId === id || (e.page >= a && e.page <= b);
+}
+async function pagesScope(pages) {
+  const set = new Set(pages);
+  const ranges = (await allChapters()).filter(c => Array.isArray(c.pages)).map(c => [c.id, c.pages]);
+  const overlaps = ([a, b]) => pages.some(p => p >= a && p <= b);
+  return e => {
+    if (e.page) return set.has(e.page);
+    if (e.pages && overlaps(e.pages)) return true;
+    const r = e.chapterId && ranges.find(x => x[0] === e.chapterId);
+    return !!(r && overlaps(r[1]));
+  };
+}
+async function libCount(scope) { const f = await scope; return (await libAll()).filter(f).length; }
+// One remixed version of a stored question.
+function variant(e) {
+  const q = e.q, correct = q.options[q.answerIndex];
+  const stem = shuffle([q.stem, ...(q.altStems || [])])[0];
+  const wrongs = shuffle([...q.options.filter((_, i) => i !== q.answerIndex), ...(q.extraDistractors || [])]).slice(0, 3);
+  const options = shuffle([correct, ...wrongs]);
+  return { ...q, stem, options, answerIndex: options.indexOf(correct), _lib: e.id, offline: true };
+}
+async function libPick(scope, n, skip = new Set()) {
+  const f = await scope, now = Date.now();
+  const items = (await libAll()).filter(e => f(e) && !skip.has(e.id));
+  const score = e => (e.seen ? 0 : 3) + (e.seen ? 4 * e.wrong / e.seen : 0)
+    + Math.min(5, (now - (e.lastSeen || 0)) / 864e5) * 0.6 + Math.random() * 2.5;
+  return items.map(e => [score(e), e]).sort((a, b) => b[0] - a[0]).slice(0, n).map(x => variant(x[1]));
+}
+async function startOffline(opts) {
+  const set = await libPick(opts.scope(), opts.count);
+  if (!set.length) { alert('Your offline bank has no questions for this yet. Open the app while online and it will build one in the background.'); return; }
+  runQuiz({ ...opts, title: opts.title.replace(/ · Offline mix$/, '') + ' · Offline mix', fixed: set, again: () => startOffline(opts) });
+}
+// One-time: put questions you already have (answered history and saved banks) into the library.
+async function libSeed() {
+  if ((await getMeta('libSeeded'))?.v) return;
+  for (const c of await allChapters()) {
+    await libAdd({ chapterId: c.id }, [...(c.history || []).filter(h => h.q).map(h => h.q), ...(c.bank || [])]);
+  }
+  const t = await getTotd();
+  await libAdd({ pages: pagesOf(t.pages) }, [...(t.history || []).filter(h => h.q).map(h => h.q), ...(t.bank || [])]);
+  await putMeta({ id: 'libSeeded', v: 1 });
+}
+
 // ---------- Quiz ----------
 async function quizView(id, count = settings.count) {
   const c = await getChapter(id);
   if (!c) return home();
-  const pool = chapterPool(id);
-  runQuiz({
+  runQuiz(chapterOpts(c, count));
+}
+function chapterOpts(c, count) {
+  const id = c.id, pool = chapterPool(id);
+  return {
     title: `Ch ${c.number} Quiz`, back: () => chapterView(id), backLabel: 'Back to chapter', count, pool,
     record: entry => pool.update(r => { r.history = [...(r.history || []), entry].slice(-500); return r; }),
-  });
+    scope: () => chapterScope(id),
+  };
 }
 
 // opts = { title, back, backLabel, count, pool, record(entry) }
 async function runQuiz(opts) {
-  const { title, back, backLabel, count, pool, record } = opts;
+  const { title, back, backLabel, count, pool, record, fixed } = opts;
   setBar(title, back);
   const token = {}; runQuiz.current = token;
   const live = () => runQuiz.current === token;
 
-  const qs = await takeFromBank(pool, count);
-  let need = count - qs.length, finished = false, failure = null, waiter = null;
+  const qs = fixed ? [...fixed] : await takeFromBank(pool, count);
+  let need = fixed ? 0 : count - qs.length, finished = false, failure = null, waiter = null, mixed = 0;
   const wake = () => { const f = waiter; waiter = null; f?.(); };
+  // Fill whatever is still missing from the offline bank (remixed).
+  const fromLibrary = async () => {
+    if (need <= 0) return 0;
+    const more = await libPick(opts.scope(), need, new Set(qs.map(q => q._lib || norm(q.stem))));
+    qs.push(...more); need -= more.length; mixed += more.length;
+    return more.length;
+  };
 
-  if (need > 0) {
+  if (need > 0 && (!isOnline() || !settings.apiKey)) {
+    await fromLibrary();
+    finished = true;
+    if (!qs.length) failure = new Error(!isOnline() ? "You're offline and the offline bank has no questions for this yet." : 'Add your Gemini API key in Settings to make new questions.');
+  } else if (need > 0) {
     const w = fillBank(pool, { quickFirst: qs.length === 0, minTarget: need });
     if (!w) {
       finished = true;
@@ -821,27 +971,36 @@ async function runQuiz(opts) {
           const more = await takeFromBank(pool, need);
           qs.push(...more); need -= more.length;
         }
-        if (ev.type === 'error') failure = ev.err;
+        if (ev.type === 'error') { failure = ev.err; await fromLibrary(); }
         if (ev.type === 'done') finished = true;
         if (need <= 0 || ev.type === 'done') w.listeners.delete(onEv);
         wake();
       };
       w.listeners.add(onEv);
     }
-  } else {
+  } else if (!fixed) {
     fillBank(pool); // quietly top the bank back up for next time
   }
   const pending = () => need > 0 && !finished;
 
   if (!qs.length) {
-    view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted" aria-live="polite">Writing the first ${qWord(Math.min(FIRST_BATCH, count))}…<br>Usually 5–20 seconds. The rest load while you answer.</p>`;
+    const libN = await libCount(opts.scope());
+    if (!live()) return;
+    view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted" aria-live="polite">Writing the first ${qWord(Math.min(FIRST_BATCH, count))}…<br>Usually 5–20 seconds. The rest load while you answer.</p>
+      ${libN ? `<button type="button" class="secondary" id="useLib">Don't wait: use offline bank now (${libN} saved)</button>
+      <div class="muted center">New questions keep being made in the background for next time.</div>` : ''}`;
+    $('#useLib')?.addEventListener('click', async () => { await fromLibrary(); finished = true; wake(); });
     while (!qs.length && pending()) await new Promise(r => { waiter = r; });
     if (!live()) return;
     if (!qs.length) {
       const key = !settings.apiKey;
+      const rv = await libCount(opts.scope());
+      if (!live()) return;
       view.innerHTML = `<div class="card ${key ? 'warn' : ''}"><b>Couldn't load questions</b><p class="error">${esc(failure?.message || 'Unknown error.')}</p></div>
-        <button type="button" class="primary" id="retry">${key ? 'Open Settings' : 'Try again'}</button>`;
+        ${rv ? `<button type="button" class="primary" id="review">Practise ${qWord(Math.min(rv, count))} from your offline bank</button>` : ''}
+        <button type="button" class="${rv ? 'secondary' : 'primary'}" id="retry">${key ? 'Open Settings' : 'Try again'}</button>`;
       $('#retry').addEventListener('click', () => key ? settingsView() : runQuiz(opts));
+      $('#review')?.addEventListener('click', () => startOffline(opts));
       return;
     }
   }
@@ -854,7 +1013,7 @@ async function runQuiz(opts) {
     const q = qs[idx];
     view.innerHTML = `
       <div class="progress"><div style="width:${(idx / total()) * 100}%"></div></div>
-      <div class="qmeta">Question ${idx + 1} of ${total()} · ${esc(q.cognitiveLevel || '')} · ${esc(q.subtopic || '')}</div>
+      <div class="qmeta">Question ${idx + 1} of ${total()} · ${esc(q.cognitiveLevel || '')} · ${esc(q.subtopic || '')}${q.offline ? ' · 📚 offline mix' : ''}</div>
       <p class="stem">${esc(q.stem)}</p>
       ${q.options.map((o, i) => `<button type="button" class="opt" data-i="${i}"><b>${'ABCD'[i]}</b><span>${esc(o)}</span></button>`).join('')}
       <div id="after"></div>`;
@@ -887,7 +1046,8 @@ async function runQuiz(opts) {
       <button type="button" class="primary" id="next">${last ? 'See score' : 'Next'}</button>`;
     $('#next').addEventListener('click', next);
     $('#next').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    await record({ stem: q.stem, correct, subtopic: q.subtopic, t: Date.now() });
+    libMark(q._lib || norm(q.stem), correct).catch(() => {});
+    await record({ stem: q.stem, correct, subtopic: q.subtopic, t: Date.now(), q: savedQ(q), offline: !!q.offline });
   }
 
   function renderEnd() {
@@ -899,7 +1059,8 @@ async function runQuiz(opts) {
         <div class="score">${score} / ${n}</div>
         <div class="muted">${pct}% · CSCS pass mark is a scaled score of 70</div>
       </div>
-      ${short ? `<div class="card warn">Only ${qWord(n)} of ${count} could be loaded${failure ? `: ${esc(failure.message)}` : '.'}</div>` : ''}
+      ${short && !fixed ? `<div class="card warn">Only ${qWord(n)} of ${count} could be loaded${failure ? `: ${esc(failure.message)}` : '.'}</div>` : ''}
+      ${mixed && !fixed ? `<div class="card muted">${qWord(mixed)} came from your offline bank because new ones couldn't be made in time.</div>` : ''}
       <button type="button" class="primary" id="again">New quiz (${qWord(count)})</button>
       <button type="button" class="secondary" id="done">${esc(backLabel)}</button>
       ${missed.length ? `<h2>Review what you missed</h2>` + missed.map(({ q, picked }) => `
@@ -910,9 +1071,9 @@ async function runQuiz(opts) {
           <p style="margin:0 0 8px">Correct: <b>${esc(q.options[q.answerIndex])}</b></p>
           <div class="muted">${esc(q.explanation)}</div>
         </div>`).join('') : ''}`;
-    $('#again').addEventListener('click', () => runQuiz(opts));
+    $('#again').addEventListener('click', () => opts.again ? opts.again() : runQuiz(opts));
     $('#done').addEventListener('click', back);
-    fillBank(pool);
+    if (!fixed) fillBank(pool);
   }
 
   renderQ();
@@ -977,6 +1138,10 @@ async function totdView() {
       ${countPicker()}
       <button class="primary" type="submit" id="startBtn">Start test</button>
       <div class="muted center" id="bankInfo" data-key="totd" aria-live="polite"></div>
+      <button class="secondary" type="button" id="prepBtn">Prepare for later (make questions now)</button>
+      <div class="muted">Busy at night? Set tonight's pages earlier in the day and tap this. Keep the app open for a minute or two while questions are saved on this device.</div>
+      <button class="secondary" type="button" id="reviewBtn">📚 Offline mix for these pages</button>
+      <div class="muted center" id="libInfo" aria-live="polite"></div>
       <div class="status" id="status" aria-live="polite"></div>
       ${t.history.length ? `<button class="secondary" type="button" id="resetBtn">Reset Test of the Day history</button>` : ''}
     </form>`;
@@ -1019,11 +1184,36 @@ async function totdView() {
     } catch (err) { setStatus('Could not open that PDF: ' + err.message, true); }
   });
 
-  $('#f').addEventListener('submit', async e => {
-    e.preventDefault();
+  const totdOpts = (pool, count) => ({
+    title: 'Test of the Day', back: totdView, backLabel: 'Back to Test of the Day', count, pool,
+    record: entry => pool.update(r => { r.history = [...(r.history || []), entry].slice(-500); r.lastRun = Date.now(); return r; }),
+    scope: () => pagesScope(pagesOf(pagesInp.value)),
+  });
+  $('#reviewBtn').addEventListener('click', () => startOffline(totdOpts(totdPool(t.bankSig || ''), getCount())));
+  const libNote = () => showLib(pagesScope(pagesOf(pagesInp.value)));
+  pagesInp.addEventListener('input', libNote); libNote();
+  view.querySelectorAll('.chip').forEach(b => b.addEventListener('click', () => setTimeout(libNote)));
+  $('#f').addEventListener('submit', e => { e.preventDefault(); go(true); });
+  $('#prepBtn').addEventListener('click', () => go(false));
+
+  // start = true: start the test now. start = false: just make and save questions for later.
+  async function go(start) {
     const btn = $('#startBtn');
+    // Offline: skip the PDF and the AI, go straight to the offline bank for these pages.
+    const offlineRun = () => {
+      const pages = pagesOf(pagesInp.value);
+      if (!pages.length) return setStatus('Enter the pages to cover, e.g. 45-62, 80.', true);
+      if (!start) return setStatus("You're offline. Connect to the internet to make new questions.", true);
+      t.pages = fmtPages(pages);
+      updateRec('meta', 'totd', r => r ? Object.assign(r, { pages: t.pages }) : null).catch(() => {});
+      startOffline(totdOpts(totdPool(t.bankSig || ''), getCount()));
+    };
+    if (!isOnline()) return offlineRun();
     let doc;
-    try { doc = await ensurePdf(setStatus); } catch (err) { return setStatus('Could not open the saved PDF: ' + err.message, true); }
+    try { doc = await ensurePdf(setStatus); } catch (err) {
+      if (start && await libCount(pagesScope(pagesOf(pagesInp.value)))) return offlineRun();
+      return setStatus('Could not open the saved PDF: ' + err.message, true);
+    }
     if (!doc) return setStatus('Pick your textbook PDF first.', true);
     let pages;
     try { pages = parsePages(pagesInp.value, doc.numPages); } catch (err) { return setStatus(err.message, true); }
@@ -1034,10 +1224,16 @@ async function totdView() {
     pagesInp.value = t.pages;
     const sig = sigOf(t.pages, t.topics, t.guideline);
     const pool = totdPool(sig);
-    const totdRun = () => runQuiz({
-      title: 'Test of the Day', back: totdView, backLabel: 'Back to Test of the Day', count, pool,
-      record: entry => pool.update(r => { r.history = [...(r.history || []), entry].slice(-500); r.lastRun = Date.now(); return r; }),
-    });
+    const totdRun = () => {
+      if (start) return runQuiz(totdOpts(pool, count));
+      t.bankSig = sig;
+      btn.disabled = false;
+      if (!settings.apiKey) return setStatus('Add your Gemini API key in Settings first.', true);
+      const w = fillBank(pool, { minTarget: Math.max(count, bankTarget()) });
+      w?.listeners.add(ev => { if (ev.type === 'error') setStatus(`Paused: ${ev.err.message} It will try again next time you open the app.`, true); });
+      watchBank(pool);
+      setStatus(w ? 'Making questions in the background. Keep this screen open for a minute or two.' : 'Questions for these pages are already saved.');
+    };
     // Same pages as last time and questions already saved: skip reading the PDF entirely.
     const cur = await getTotd();
     if (cur.bankSig === sig && cur.src) {
@@ -1065,7 +1261,7 @@ async function totdView() {
     // New selection: save its text and start a fresh question bank for it.
     await updateRec('meta', 'totd', r => Object.assign(r, { src, bankSig: sig, bank: [] }));
     totdRun();
-  });
+  }
 }
 
 // ---------- Settings ----------
@@ -1079,15 +1275,18 @@ function settingsView() {
       <label for="model">Model</label>
       <input id="model" autocapitalize="off" spellcheck="false" value="${esc(settings.model)}">
       <div class="muted">Must be a free-tier model. If you get "model not found", check the model list in AI Studio.</div>
-      <label for="backup">Backup model (used if the main one is busy)</label>
-      <input id="backup" autocapitalize="off" spellcheck="false" value="${esc(settings.backupModel)}" placeholder="e.g. a Flash-Lite model from AI Studio">
-      <div class="muted">Optional. Copy another free model name from AI Studio.</div>
+      <label for="backup">Backup models (used if the main one is busy)</label>
+      <input id="backup" autocapitalize="off" spellcheck="false" value="${esc(settings.backupModel)}" placeholder="e.g. two other free models, separated by commas">
+      <div class="muted">Optional but recommended. Add one or more other free model names from AI Studio, separated by commas (e.g. a Flash-Lite model and an older Flash model). The app rotates through them when one is busy.</div>
       <label for="count">Default questions per quiz (1–40)</label>
       <input id="count" type="number" min="1" max="40" value="${settings.count}">
       <div class="muted">You can also change this every time you start a quiz.</div>
       <label for="bank">Questions to keep ready per chapter (0–60)</label>
       <input id="bank" type="number" min="0" max="60" value="${bankTarget()}">
       <div class="muted">Made in the background and saved on this device, so quizzes start instantly and still work when Google is busy. 0 turns this off (uses less of your free quota).</div>
+      <label for="lib">Offline bank size per chapter / page set (0–300)</label>
+      <input id="lib" type="number" min="0" max="300" value="${libTarget()}">
+      <div class="muted">While you're online, the app keeps building a permanent bank up to this size. Offline, it remixes them (different wording, scenarios and wrong options). 0 stops the extra building.</div>
       <button class="primary" type="submit">Save</button>
       <button class="secondary" type="button" id="test">Test my key</button>
       <div class="status" id="status"></div>
@@ -1102,6 +1301,9 @@ function settingsView() {
     const b = parseInt($('#bank').value, 10);
     settings.bankSize = Number.isFinite(b) ? Math.min(60, Math.max(0, b)) : DEFAULTS.bankSize;
     $('#bank').value = settings.bankSize;
+    const lb = parseInt($('#lib').value, 10);
+    settings.libSize = Number.isFinite(lb) ? Math.min(300, Math.max(0, lb)) : DEFAULTS.libSize;
+    $('#lib').value = settings.libSize;
     saveSettings();
   };
   $('#f').addEventListener('submit', e => { e.preventDefault(); read(); status.className = 'status'; status.textContent = 'Saved.'; });
@@ -1119,6 +1321,54 @@ function settingsView() {
     onRetry = null;
   });
 }
+
+// ---------- Warm-up ----------
+// Whenever the app is opened (or brought back to the front), quietly top up the question banks for
+// Test of the Day and your 3 most recently practised chapters. If Google is busy, try again in 5 minutes.
+let warming = false, warmTimer = null;
+async function warmUp() {
+  if (warming || !settings.apiKey || !isOnline() || (!bankTarget() && !libTarget())) return;
+  warming = true;
+  let failed = false;
+  try {
+    const pools = [];
+    const t = await getTotd();
+    if (t.bankSig && t.src) pools.push(totdPool(t.bankSig));
+    const last = c => (c.history?.length ? c.history[c.history.length - 1].t || 0 : 0);
+    (await allChapters()).filter(last).sort((a, b) => last(b) - last(a)).slice(0, 3)
+      .forEach(c => pools.push(chapterPool(c.id)));
+    for (const p of pools) {
+      const w = bankTarget() ? fillBank(p) : null;
+      if (!w) continue;
+      let err = null;
+      w.listeners.add(ev => { if (ev.type === 'error') err = ev.err; });
+      await w.promise;
+      if (err) failed = true;
+    }
+    // Then grow the offline bank (a few batches each time, to go easy on your free quota).
+    for (const p of pools) {
+      if (failed || !isOnline()) break;
+      for (let k = 0; k < 2; k++) {
+        const s = await p.source();
+        if (!s) break;
+        const scope = await p.scope();
+        const lib = (await libAll()).filter(scope);
+        if (lib.length >= libTarget()) break;
+        try {
+          const qs = await generateQuiz({ ...s.src, history: [...(s.src.history || []), ...lib.slice(-60).map(e => ({ stem: e.q.stem }))] }, BATCH, noop);
+          await libAdd(await p.libMeta(), qs);
+        } catch { failed = true; break; }
+      }
+    }
+  } catch { failed = true; }
+  finally { warming = false; }
+  clearTimeout(warmTimer);
+  if (failed) warmTimer = setTimeout(warmUp, 5 * 60 * 1000);
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') warmUp(); });
+window.addEventListener('online', () => warmUp());
+libSeed().catch(() => {});
+setTimeout(warmUp, 1500);
 
 home().catch(err => { view.innerHTML = `<div class="card error">Startup error: ${esc(err.message)}</div>`; });
 </script>
