@@ -171,6 +171,46 @@ const OUTLINE = {
   ]},
 };
 const topicKey = (d, l) => `${d}|${l}`;
+// ---------- Section balancing ----------
+// Each ticked topic gets a share of questions: its domain's official exam weight (sum of OUTLINE mix),
+// split evenly across the topics you ticked in that domain.
+const domainWeight = d => (OUTLINE[d]?.mix || [0, 0, 0]).reduce((a, b) => a + b, 0);
+function topicShares(keys) {
+  keys = keys.filter(k => OUTLINE[k.split('|')[0]]);
+  const per = {};
+  keys.forEach(k => { const d = k.split('|')[0]; per[d] = (per[d] || 0) + 1; });
+  const w = keys.map(k => { const d = k.split('|')[0]; return domainWeight(d) / per[d]; });
+  const tot = w.reduce((a, b) => a + b, 0) || 1;
+  return keys.map((k, i) => [k, w[i] / tot]);
+}
+// Hands out n questions to whichever topics are furthest below their share, counting what is
+// already in the bank / recent history, so small batches rotate instead of always hitting the same topics.
+function allocate(keys, n, counts = {}) {
+  const shares = topicShares(keys);
+  if (!shares.length || n <= 0) return null;
+  const c = shares.map(([k]) => counts[k] || 0);
+  let total = c.reduce((a, b) => a + b, 0);
+  const out = {};
+  for (let s = 0; s < n; s++) {
+    total++;
+    let best = 0, bv = -Infinity;
+    shares.forEach(([, w], i) => { const v = w * total - c[i] + Math.random() * 1e-6; if (v > bv) { bv = v; best = i; } });
+    c[best]++;
+    const k = shares[best][0];
+    out[k] = (out[k] || 0) + 1;
+  }
+  return out;
+}
+function topicCounts(qs) {
+  const m = {};
+  qs.forEach(q => { const k = q?.topic || q?.q?.topic; if (k) m[k] = (m[k] || 0) + 1; });
+  return m;
+}
+// Adds a per-topic quota to a generation request. `already` = questions already made/answered for this pool.
+function withQuota(src, n, already) {
+  const quota = allocate(src.topics || [], n, topicCounts(already));
+  return quota ? { ...src, quota } : src;
+}
 function guidelineFor(keys) {
   return keys.map(k => {
     const [d, l] = k.split('|');
@@ -562,8 +602,9 @@ function randomExcerpt(text, maxChars) {
   if (text.length <= maxChars) return text;
   const size = 3000, chunks = [];
   for (let i = 0; i < text.length; i += size) chunks.push(text.slice(i, i + size));
-  const pick = shuffle([...chunks.keys()]).slice(0, Math.floor(maxChars / size)).sort((a, b) => a - b);
-  return pick.map(i => chunks[i]).join('\n…\n');
+  // Evenly spaced chunks with a random start: covers the whole selection every time, but varies between batches.
+  const k = Math.floor(maxChars / size), step = chunks.length / k, off = Math.random() * step;
+  return Array.from({ length: k }, (_, j) => chunks[Math.min(chunks.length - 1, Math.floor(off + j * step))]).join('\n…\n');
 }
 
 function cleanQuestions(qs, avoid) {
@@ -679,6 +720,8 @@ TEST GUIDELINE:
 ${src.guideline || '(not provided — use the main testable concepts in the excerpt)'}
 
 ${mixLine(src.mix, n)}
+${src.quota ? `QUESTION QUOTA (follow exactly; label each question's "topic" with the code in brackets):
+${Object.entries(src.quota).map(([k, c]) => { const [d, l] = k.split('|'); const t = OUTLINE[d]?.topics.find(x => x[0] === l); return `- [${k}] ${d} ${l}. ${t ? t[1] : ''}: ${qWord(c)}`; }).join('\n')}` : ''}
 Spread questions across ALL listed guideline items.
 
 Write exactly ${qWord(n)} (NEW multiple-choice).
@@ -705,8 +748,9 @@ ${randomExcerpt(src.text, 40000)}`;
       altStems: { type: 'ARRAY', items: { type: 'STRING' } },
       extraDistractors: { type: 'ARRAY', items: { type: 'STRING' } },
       sourcePage: { type: 'INTEGER' },
+      ...(src.quota ? { topic: { type: 'STRING', enum: Object.keys(src.quota) } } : {}),
     },
-    required: ['stem', 'options', 'answerIndex', 'explanation', 'cognitiveLevel', 'subtopic', 'altStems', 'extraDistractors'],
+    required: ['stem', 'options', 'answerIndex', 'explanation', 'cognitiveLevel', 'subtopic', 'altStems', 'extraDistractors', ...(src.quota ? ['topic'] : [])],
   };
   const { text, finishReason } = await callGemini({
     systemInstruction: { parts: [{ text: SYSTEM }] },
@@ -741,7 +785,7 @@ const noop = () => {};
 // { key, source(): {src, bank} | null, update(fn), accept(rec) }
 function chapterSource(c) {
   return { header: `CHAPTER ${c.number}: ${c.title}\nEXAM DOMAIN: ${c.domain}`,
-    guideline: c.guideline, mix: OUTLINE[c.domain]?.mix, text: c.text, history: c.history };
+    guideline: c.guideline, topics: c.topics || [], mix: OUTLINE[c.domain]?.mix, text: c.text, history: c.history };
 }
 function chapterPool(id) {
   return {
@@ -759,7 +803,7 @@ function totdPool(sig) {
     key: 'totd',
     async source() {
       const t = await getTotd();
-      return accept(t) ? { src: { ...t.src, history: t.history }, bank: t.bank || [] } : null;
+      return accept(t) ? { src: { ...t.src, topics: t.topics || [], history: t.history }, bank: t.bank || [] } : null;
     },
     update: fn => updateRec('meta', 'totd', r => fn(Object.assign({ id: 'totd', history: [], bank: [] }, r || {}))),
     accept,
@@ -775,7 +819,7 @@ async function takeFromBank(pool, n) {
   if (n <= 0) return got;
   await pool.update(r => {
     if (!pool.accept(r) || !r.bank?.length) return null;
-    got = r.bank.slice(0, n);
+    got = shuffle(r.bank.slice(0, n));
     r.bank = r.bank.slice(n);
     return r;
   });
@@ -802,7 +846,7 @@ function fillBank(pool, { quickFirst = false, minTarget = 0 } = {}) {
         quick = false;
         // Avoid repeats of both answered questions and ones already waiting in the bank.
         const src = { ...s.src, history: [...(s.src.history || []), ...s.bank.map(q => ({ stem: q.stem }))] };
-        const qs = await generateQuiz(src, n, msg => w.notify(msg));
+        const qs = await generateQuiz(withQuota(src, n, [...s.bank, ...(s.src.history || []).slice(-40)]), n, msg => w.notify(msg));
         const saved = await pool.update(r => pool.accept(r) ? (r.bank = [...(r.bank || []), ...qs], r) : null);
         await libAdd(await pool.libMeta(), qs).catch(() => {});
         if (!saved) break; // pages/guideline changed meanwhile
@@ -843,7 +887,7 @@ function watchBank(pool) {
 // Offline (or when Google is busy) quizzes are built from it, remixing the stem, the distractors and the order,
 // favouring questions you've got wrong, haven't seen yet, or haven't seen for a while.
 const savedQ = q => ({ stem: q.stem, options: q.options, answerIndex: q.answerIndex,
-  explanation: q.explanation, cognitiveLevel: q.cognitiveLevel, subtopic: q.subtopic });
+  explanation: q.explanation, cognitiveLevel: q.cognitiveLevel, subtopic: q.subtopic, topic: q.topic });
 const baseQ = q => ({ ...savedQ(q), altStems: q.altStems || [], extraDistractors: q.extraDistractors || [] });
 const libTarget = () => Math.max(0, Math.min(300, settings.libSize ?? DEFAULTS.libSize));
 const pagesOf = str => { try { return str ? parsePages(str, 1e6) : []; } catch { return []; } };
@@ -1355,7 +1399,7 @@ async function warmUp() {
         const lib = (await libAll()).filter(scope);
         if (lib.length >= libTarget()) break;
         try {
-          const qs = await generateQuiz({ ...s.src, history: [...(s.src.history || []), ...lib.slice(-60).map(e => ({ stem: e.q.stem }))] }, BATCH, noop);
+          const qs = await generateQuiz(withQuota({ ...s.src, history: [...(s.src.history || []), ...lib.slice(-60).map(e => ({ stem: e.q.stem }))] }, BATCH, lib), BATCH, noop);
           await libAdd(await p.libMeta(), qs);
         } catch { failed = true; break; }
       }
