@@ -596,7 +596,9 @@ const SYSTEM = `You write practice items for the NSCA CSCS (Certified Strength a
 Every question must be answerable from the provided textbook excerpt and must test a competency in the given exam guideline.
 Rules: one best answer; exactly four options; plausible distractors; no "all of the above" or "none of the above";
 cover as many different subtopics as possible; explanations must justify the correct answer and briefly say why the
-most tempting distractor is wrong; never refer to option letters or positions in explanations.`;
+most tempting distractor is wrong; never refer to option letters or positions in explanations.
+Every question in a set must test a DIFFERENT fact: no two questions may share the same correct answer, and no question
+may be a rewording or a new scenario of another question (those variations belong only in altStems).`;
 
 function randomExcerpt(text, maxChars) {
   if (text.length <= maxChars) return text;
@@ -607,16 +609,44 @@ function randomExcerpt(text, maxChars) {
   return Array.from({ length: k }, (_, j) => chunks[Math.min(chunks.length - 1, Math.floor(off + j * step))]).join('\n…\n');
 }
 
+// ---------- Duplicate detection ----------
+// Two questions count as the same if they have the same correct answer, or if any version of their
+// stems (main stem or altStems) shares most of its key words. Catches rewordings and scenario recasts.
+const STOP = new Set(('a an the of to in on for and or with by is are was were be been being which what when how why who whom ' +
+  'that this these those as at from it its their his her they he she you your during most best following than into after before ' +
+  'would should could will can do does did has have had not no if most likely primary primarily main mainly').split(' '));
+const toks = s => new Set(String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(' ').filter(w => w && !STOP.has(w)));
+const jac = (a, b) => { if (!a.size || !b.size) return 0; let i = 0; for (const x of a) if (b.has(x)) i++; return i / (a.size + b.size - i); };
+const fpCache = new WeakMap();
+function fp(q) {
+  let f = fpCache.get(q);
+  if (!f) {
+    const ans = Array.isArray(q.options) && Number.isInteger(q.answerIndex) ? q.options[q.answerIndex] : '';
+    f = { ans: toks(ans), stems: [q.stem, ...(q.altStems || [])].filter(Boolean).map(toks) };
+    fpCache.set(q, f);
+  }
+  return f;
+}
+function isDup(a, b) {
+  const A = fp(a), B = fp(b);
+  if (jac(A.ans, B.ans) >= 0.8) return true;          // same correct answer
+  for (const x of A.stems) for (const y of B.stems) if (jac(x, y) >= 0.5) return true; // reworded stem
+  return false;
+}
+const dupOf = (q, list) => list.some(o => o && o !== q && isDup(q, o));
+// Turns history entries / bank items / library entries into plain question objects for comparison.
+const asQ = h => h?.q?.stem ? h.q : h;
+
 function cleanQuestions(qs, avoid) {
-  const seen = new Set(avoid.map(norm));
+  const prior = avoid.map(asQ).filter(x => x?.stem);
   const out = [];
   for (const q of qs) {
     if (!q || typeof q.stem !== 'string' || !Array.isArray(q.options) || q.options.length !== 4) continue;
     const ai = Number(q.answerIndex);
     if (!Number.isInteger(ai) || ai < 0 || ai > 3) continue;
     const key = norm(q.stem);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
+    if (!key) continue;
+    if (new Set(q.options.map(norm)).size !== 4) continue; // repeated options inside one question
     const correct = q.options[ai];
     const options = shuffle([...q.options]);
     const strs = a => (Array.isArray(a) ? a : []).filter(x => typeof x === 'string' && x.trim()).map(x => x.trim());
@@ -624,8 +654,10 @@ function cleanQuestions(qs, avoid) {
     const altStems = strs(q.altStems).filter(x => norm(x) !== key).slice(0, 3);
     const extraDistractors = strs(q.extraDistractors).filter(x => { const k = norm(x); if (!k || taken.has(k)) return false; taken.add(k); return true; }).slice(0, 4);
     const sp = Number(q.sourcePage);
-    out.push({ ...q, options, answerIndex: options.indexOf(correct), altStems, extraDistractors,
-      sourcePage: Number.isInteger(sp) && sp > 0 ? sp : 0, _lib: key });
+    const c = { ...q, options, answerIndex: options.indexOf(correct), altStems, extraDistractors,
+      sourcePage: Number.isInteger(sp) && sp > 0 ? sp : 0, _lib: key };
+    if (dupOf(c, prior) || dupOf(c, out)) continue; // same question/answer as one already asked or in this batch
+    out.push(c);
   }
   return out;
 }
@@ -713,7 +745,8 @@ function mixLine(m, n) {
 
 // src = { header, guideline, mix, text, history }
 async function generateQuiz(src, n, notify) {
-  const avoid = (src.history || []).slice(-80).map(h => h.stem);
+  const avoid = (src.history || []).map(asQ).filter(x => x?.stem);
+  const ansOf = x => Array.isArray(x.options) && Number.isInteger(x.answerIndex) ? x.options[x.answerIndex] : '';
   const prompt = `${src.header}
 
 TEST GUIDELINE:
@@ -730,8 +763,9 @@ For EVERY question also give (these build an offline practice bank that remixes 
 - extraDistractors: 3 more plausible but definitely wrong options in the same style and length as the others.
 - sourcePage: the [Page N] number where the answer is found, or 0 if there are no page markers.
 Keep the explanation general enough to fit every stem version.
-Do NOT repeat or closely paraphrase any of these previously asked questions:
-${avoid.length ? avoid.map(s => '- ' + s).join('\n') : '(none yet)'}
+NO REPEATS: each of the ${qWord(n)} must test a different fact, and no two may share the same correct answer.
+Do NOT repeat, reword, or recast as a new scenario any of these questions, and do not reuse their correct answers:
+${avoid.length ? avoid.slice(-100).map(x => '- ' + x.stem + (ansOf(x) ? ' → ' + ansOf(x) : '')).join('\n') : '(none yet)'}
 
 TEXTBOOK EXCERPT:
 ${randomExcerpt(src.text, 40000)}`;
@@ -814,13 +848,24 @@ function totdPool(sig) {
 
 async function bankCount(pool) { return (await pool.source())?.bank.length || 0; }
 
-async function takeFromBank(pool, n) {
+// Questions already handed to the quiz that's open right now (not yet in history or the bank).
+const reserved = new Map();
+const reservedFor = key => reserved.get(key) || [];
+
+// Takes up to n questions, skipping any that duplicate "have" (the quiz so far) or each other.
+// Skipped ones stay in the bank for a later quiz.
+async function takeFromBank(pool, n, have = []) {
   let got = [];
   if (n <= 0) return got;
   await pool.update(r => {
     if (!pool.accept(r) || !r.bank?.length) return null;
-    got = shuffle(r.bank.slice(0, n));
-    r.bank = r.bank.slice(n);
+    const pick = [], keep = [];
+    for (const q of r.bank) {
+      if (pick.length < n && !dupOf(q, have) && !dupOf(q, pick)) pick.push(q); else keep.push(q);
+    }
+    if (!pick.length) return null;
+    got = shuffle(pick);
+    r.bank = keep;
     return r;
   });
   return got;
@@ -845,7 +890,7 @@ function fillBank(pool, { quickFirst = false, minTarget = 0 } = {}) {
         const n = quick ? FIRST_BATCH : Math.min(BATCH, Math.max(FIRST_BATCH, target - s.bank.length));
         quick = false;
         // Avoid repeats of both answered questions and ones already waiting in the bank.
-        const src = { ...s.src, history: [...(s.src.history || []), ...s.bank.map(q => ({ stem: q.stem }))] };
+        const src = { ...s.src, history: [...(s.src.history || []), ...s.bank, ...reservedFor(pool.key)] };
         const qs = await generateQuiz(withQuota(src, n, [...s.bank, ...(s.src.history || []).slice(-40)]), n, msg => w.notify(msg));
         const saved = await pool.update(r => pool.accept(r) ? (r.bank = [...(r.bank || []), ...qs], r) : null);
         await libAdd(await pool.libMeta(), qs).catch(() => {});
@@ -939,16 +984,25 @@ async function libCount(scope) { const f = await scope; return (await libAll()).
 function variant(e) {
   const q = e.q, correct = q.options[q.answerIndex];
   const stem = shuffle([q.stem, ...(q.altStems || [])])[0];
-  const wrongs = shuffle([...q.options.filter((_, i) => i !== q.answerIndex), ...(q.extraDistractors || [])]).slice(0, 3);
+  const seenOpt = new Set([norm(correct)]);
+  const wrongs = shuffle([...q.options.filter((_, i) => i !== q.answerIndex), ...(q.extraDistractors || [])])
+    .filter(o => { const k = norm(o); if (!k || seenOpt.has(k)) return false; seenOpt.add(k); return true; }).slice(0, 3);
   const options = shuffle([correct, ...wrongs]);
   return { ...q, stem, options, answerIndex: options.indexOf(correct), _lib: e.id, offline: true };
 }
-async function libPick(scope, n, skip = new Set()) {
+async function libPick(scope, n, skip = new Set(), have = []) {
   const f = await scope, now = Date.now();
   const items = (await libAll()).filter(e => f(e) && !skip.has(e.id));
   const score = e => (e.seen ? 0 : 3) + (e.seen ? 4 * e.wrong / e.seen : 0)
     + Math.min(5, (now - (e.lastSeen || 0)) / 864e5) * 0.6 + Math.random() * 2.5;
-  return items.map(e => [score(e), e]).sort((a, b) => b[0] - a[0]).slice(0, n).map(x => variant(x[1]));
+  const chosen = [...have], out = [];
+  for (const [, e] of items.map(e => [score(e), e]).sort((a, b) => b[0] - a[0])) {
+    if (out.length >= n) break;
+    if (dupOf(e.q, chosen)) continue; // same answer / reworded version of one already in this set
+    chosen.push(e.q);
+    out.push(variant(e));
+  }
+  return out;
 }
 async function startOffline(opts) {
   const set = await libPick(opts.scope(), opts.count);
@@ -989,12 +1043,13 @@ async function runQuiz(opts) {
   const live = () => runQuiz.current === token;
 
   const qs = fixed ? [...fixed] : await takeFromBank(pool, count);
+  if (!fixed && pool) reserved.set(pool.key, qs);
   let need = fixed ? 0 : count - qs.length, finished = false, failure = null, waiter = null, mixed = 0;
   const wake = () => { const f = waiter; waiter = null; f?.(); };
   // Fill whatever is still missing from the offline bank (remixed).
   const fromLibrary = async () => {
     if (need <= 0) return 0;
-    const more = await libPick(opts.scope(), need, new Set(qs.map(q => q._lib || norm(q.stem))));
+    const more = await libPick(opts.scope(), need, new Set(qs.map(q => q._lib || norm(q.stem))), qs);
     qs.push(...more); need -= more.length; mixed += more.length;
     return more.length;
   };
@@ -1012,7 +1067,7 @@ async function runQuiz(opts) {
       w.notify = msg => { if (live()) { const p = view.querySelector('.center.muted'); if (p) p.textContent = msg; } };
       const onEv = async ev => {
         if (ev.type === 'batch' && need > 0) {
-          const more = await takeFromBank(pool, need);
+          const more = await takeFromBank(pool, need, qs);
           qs.push(...more); need -= more.length;
         }
         if (ev.type === 'error') { failure = ev.err; await fromLibrary(); }
@@ -1399,7 +1454,7 @@ async function warmUp() {
         const lib = (await libAll()).filter(scope);
         if (lib.length >= libTarget()) break;
         try {
-          const qs = await generateQuiz(withQuota({ ...s.src, history: [...(s.src.history || []), ...lib.slice(-60).map(e => ({ stem: e.q.stem }))] }, BATCH, lib), BATCH, noop);
+          const qs = await generateQuiz(withQuota({ ...s.src, history: [...(s.src.history || []), ...lib.map(e => e.q)] }, BATCH, lib), BATCH, noop);
           await libAdd(await p.libMeta(), qs);
         } catch { failed = true; break; }
       }
