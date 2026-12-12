@@ -130,7 +130,7 @@
 <script type="module">
 // ---------- Config ----------
 // App version shown on the home page. Bump by 1 with every update.
-const APP_VERSION = 3;
+const APP_VERSION = 5;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.min.mjs';
 const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.worker.min.mjs';
 
@@ -236,9 +236,10 @@ function topicCounts(qs) {
   return m;
 }
 // Adds a per-topic quota to a generation request. `already` = questions already made/answered for this pool.
+const isPaged = src => src?.mode === 'recent' || !!src?.split;
 function withQuota(src, n, already) {
-  if (src.mode === 'recent') {
-    const pageQuota = pageQuotaFor(src.pages, n, already);
+  if (isPaged(src)) {
+    const pageQuota = pageQuotaFor(src.pages, n, already, src.split);
     return pageQuota ? { ...src, pageQuota } : src;
   }
   const quota = allocate(src.topics || [], n, topicCounts(already));
@@ -248,7 +249,11 @@ function withQuota(src, n, already) {
 // 'balanced': questions spread evenly over every selected page, weighted by the official CSCS outline.
 // 'recent'  : back-heavy. Most questions come from the LAST pages you selected (what you just learnt).
 const RECENT_WEIGHTS = [0.15, 0.25, 0.6]; // earliest, middle, latest third of the selected pages
-function pageBands(pages) {
+// Today + review layout: two bands, "earlier pages (review)" and "today's pages", with the chosen weights.
+const SPLIT_W = { even: [0.5, 0.5], back: [0.3, 0.7] };
+function pageBands(pages, split) {
+  if (split) return [{ name: 'earlier (review)', pages: split.review || [], w: split.w[0] }, { name: "today's", pages: split.today || [], w: split.w[1] }]
+    .filter(b => b.pages.length);
   const L = (pages || []).length;
   if (!L) return [];
   const cut = [0, Math.round(L / 3), Math.round(2 * L / 3), L];
@@ -258,8 +263,8 @@ function pageBands(pages) {
 const bandOf = (bands, p) => bands.findIndex(b => b.pages.includes(Number(p)));
 const pageOfQ = q => Number(q?.sourcePage || q?.page || q?.q?.sourcePage || 0);
 // Splits n questions across the bands, topping up whichever band is furthest behind (counting what's already made).
-function pageQuotaFor(pages, n, already = []) {
-  const bands = pageBands(pages);
+function pageQuotaFor(pages, n, already = [], split) {
+  const bands = pageBands(pages, split);
   if (bands.length < 2) return null;
   const tot = bands.reduce((a, b) => a + b.w, 0);
   const counts = {};
@@ -268,16 +273,16 @@ function pageQuotaFor(pages, n, already = []) {
   return bands.map((b, i) => ({ label: `${b.name} pages (${fmtPages(b.pages)})`, n: out[i] || 0 })).filter(x => x.n);
 }
 // Offline mix: in recent mode, favour questions from the latest pages.
-function recentBias(pages, mode) {
-  if (mode !== 'recent') return null;
-  const bands = pageBands(pages);
+function recentBias(pages, mode, split) {
+  if (mode !== 'recent' && !split) return null;
+  const bands = pageBands(pages, split);
   if (bands.length < 2) return null;
   return e => { const i = bandOf(bands, e.page); return i < 0 ? 0 : bands[i].w * 8; };
 }
 // Excerpt sent to the AI. Recent mode gives the latest pages most of the space; page markers are kept intact.
 function excerptFor(src, maxChars = 40000) {
   const text = src.text || '';
-  const bands = src.mode === 'recent' ? pageBands(src.pages) : [];
+  const bands = isPaged(src) ? pageBands(src.pages, src.split) : [];
   if (bands.length < 2 || text.length <= maxChars) return randomExcerpt(text, maxChars);
   const parts = text.split(/\[Page (\d+)\]/), byPage = new Map();
   for (let i = 1; i < parts.length; i += 2) byPage.set(Number(parts[i]), `[Page ${parts[i]}]` + (parts[i + 1] || ''));
@@ -444,7 +449,7 @@ async function home() {
   let h = '';
   if (!settings.apiKey) h += `<div class="card warn">Add your Gemini API key in <b>Settings</b> (top right) first.</div>`;
   h += `<button type="button" class="totd" id="totdBtn"><b>📅 Test of the Day</b><small>${totd.pages
-    ? `Last covered pages ${esc(totd.pages)}${totd.mode === 'recent' ? ' (recent focus)' : ''} · tap to change pages and start` : 'Pick any pages to revise, every time'}</small></button>`;
+    ? `Last covered ${String(totd.mode).startsWith('split') && totd.today ? `today: ${esc(totd.today)} + review: ${esc(totd.pages)}` : `pages ${esc(totd.pages)}${totd.mode === 'recent' ? ' (recent focus)' : ''}`} · tap to change and start` : 'Pick any pages to revise, every time'}</small></button>`;
   const lib = await libAll().catch(() => []);
   const dueN = lib.filter(e => isDue(e)).length, leechN = lib.filter(e => e.leech).length;
   h += `<button type="button" class="row" id="revBtn"><b>🧠 Review &amp; progress</b><small>${dueN ? `📌 ${qWord(dueN)} due today` : 'Nothing due today'}${leechN ? ` · ${leechN} leech${leechN === 1 ? '' : 'es'} to re-read` : ''} · weak topics · mixed review</small></button>`;
@@ -478,6 +483,9 @@ async function chapterView(id) {
       <div class="stem">${esc(c.title)}</div>
       <div class="muted">${stats(c)} · ${words.toLocaleString()} words of chapter text</div>
     </div>
+    <div class="card"><b>📌 Bolded key terms</b><div class="muted" style="margin-top:6px">${keyTermInfo(c)}</div>
+        ${c.boldScan ? '' : `<button type="button" class="secondary" id="scanBtn">🔎 Scan this chapter's PDF pages for bolded terms</button>`}
+        <div class="status" id="scanStatus" aria-live="polite"></div></div>
     <div class="card"><b>Test guideline</b><div class="muted" style="white-space:pre-wrap;margin-top:6px">${esc(c.guideline || '(none added)')}</div></div>
     <div class="card">${countPicker()}
       <button type="button" class="primary" id="startBtn">Start quiz</button>
@@ -492,7 +500,20 @@ async function chapterView(id) {
   $('#reviewBtn').addEventListener('click', () => startOffline(chapterOpts(c, getCount())));
   showLib(chapterScope(c.id));
   watchBank(chapterPool(c.id));
-  $('#editBtn').addEventListener('click', () => editChapterView(c));
+    $('#editBtn').addEventListener('click', () => editChapterView(c));
+    $('#scanBtn')?.addEventListener('click', async () => {
+      const say = (m, err) => { const st = $('#scanStatus'); if (st) { st.textContent = m; st.className = 'status' + (err ? ' error' : ''); } };
+      if (!Array.isArray(c.pages)) return say('This chapter has no page range saved.', true);
+      $('#scanBtn').disabled = true;
+      try {
+        const doc = await ensurePdf(say);
+        if (!doc) { $('#scanBtn').disabled = false; return say('Pick your textbook PDF (in Add chapter or Test of the Day) first, then try again.', true); }
+        if (c.pages[1] > doc.numPages) { $('#scanBtn').disabled = false; return say("This chapter's pages aren't in the saved PDF.", true); }
+        const text = await extractText(doc, c.pages[0], c.pages[1], (i, n) => say(`Reading page ${i} of ${n}…`));
+        await updateRec('chapters', c.id, r => r ? Object.assign(r, { text, boldScan: 1 }) : null);
+        chapterView(c.id);
+      } catch (err) { $('#scanBtn').disabled = false; say('Scan failed: ' + err.message, true); }
+    });
   $('#resetBtn').addEventListener('click', async () => {
     if (!confirm('Clear answered-question history for this chapter?')) return;
     await updateRec('chapters', c.id, r => r ? (r.history = [], r) : null); chapterView(c.id);
@@ -503,6 +524,13 @@ async function chapterView(id) {
   });
 }
 
+function keyTermInfo(c) {
+  if (!c.boldScan) return 'Not scanned yet. Chapters added before ver. 4 need one scan so questions can lean on the textbook\'s bolded terms.';
+  const t = boldTerms(c.text);
+  if (!t.length) return 'No bold text was detected in these pages (some PDFs don\'t store font weight). Questions use the usual exam-style spread.';
+  return `${t.length} found. About half of each quiz hinges on these (terms you haven't practised come first); the rest covers other outline content. ` +
+    `<details class="mix"><summary>Show terms</summary><div class="muted" style="margin-top:6px">${t.map(esc).join(' · ')}</div></details>`;
+}
 function editChapterView(c) {
   setBar('Edit chapter', () => chapterView(c.id));
   view.innerHTML = `
@@ -543,10 +571,66 @@ async function getPdfjs() {
   return pdfjsLib;
 }
 
+// Bolded words in the textbook are its key terms. They are wrapped in **double asterisks** in the saved text so the
+// question writer can lean on them. Headings (bold lines on their own, or larger type) and figure labels are left unmarked.
+const BOLD_NAME = /bold|black|heavy|semibold|demi/i;
+async function boldFontsOf(page, tc) {
+  const ids = [...new Set(tc.items.map(it => it.fontName).filter(Boolean))], bold = new Set();
+  for (const id of ids) if (BOLD_NAME.test(tc.styles?.[id]?.fontFamily || '')) bold.add(id);
+  try { await page.getOperatorList(); } catch { return bold; } // loads the page's fonts so their names can be read
+  await Promise.all(ids.map(id => new Promise(res => {
+    const t = setTimeout(res, 2000);
+    const done = f => { clearTimeout(t); if (f && (f.bold || f.black || BOLD_NAME.test(f.name || ''))) bold.add(id); res(); };
+    try { page.commonObjs.get(id, done); } catch { clearTimeout(t); res(); }
+  })));
+  return bold;
+}
+const termOk = t => t.length >= 2 && t.length <= 60 && /[a-z]/i.test(t) && t.split(/\s+/).length <= 6
+  && !/^(figure|fig\.|table|box|chapter|key points?|key terms?|objectives|conclusion|summary|study questions)\b/i.test(t);
+function markedText(items, bold) {
+  // Body text size = the most common size of non-bold text on the page.
+  const sz = new Map();
+  for (const it of items) if (/\S/.test(it.str || '') && !bold.has(it.fontName)) {
+    const h = Math.round((it.height || 0) * 2) / 2; sz.set(h, (sz.get(h) || 0) + it.str.length);
+  }
+  const body = [...sz].sort((a, b) => b[1] - a[1])[0]?.[0] || 0;
+  let out = '', line = [];
+  const endLine = () => {
+    const plain = line.some(it => /\S/.test(it.str || '') && !bold.has(it.fontName)); // bold-only line = heading
+    let run = null;
+    const flush = () => {
+      if (!run) return;
+      const t = run.s.replace(/\s+/g, ' ').trim().replace(/[.:;,]+$/, '');
+      const ok = plain && (!body || run.h <= body * 1.15) && termOk(t);
+      out += ok ? run.s.replace(/^(\s*)([\s\S]*?)(\s*)$/, '$1**$2**$3') : run.s;
+      run = null;
+    };
+    for (const it of line) {
+      const s = (it.str || '') + (it.hasEOL ? '\n' : ' ');
+      if (!/\S/.test(it.str || '')) { if (run) run.s += s; else out += s; }
+      else if (bold.has(it.fontName)) { run = run || { s: '', h: 0 }; run.s += s; run.h = Math.max(run.h, it.height || 0); }
+      else { flush(); out += s; }
+    }
+    flush();
+    line = [];
+  };
+  for (const it of items) { line.push(it); if (it.hasEOL) endLine(); }
+  endLine();
+  return out;
+}
+// Unique bolded terms in a piece of text, in order of appearance.
+function boldTerms(text) {
+  const seen = new Set(), out = [];
+  for (const m of String(text || '').matchAll(/\*\*([^*\n]{2,80}?)\*\*/g)) {
+    const t = m[1].replace(/\s+/g, ' ').trim().replace(/[.:;,]+$/, ''), k = norm(t);
+    if (k && !seen.has(k)) { seen.add(k); out.push(t); }
+  }
+  return out;
+}
 async function pageText(doc, i) {
   const page = await doc.getPage(i);
   const tc = await page.getTextContent();
-  return tc.items.map(it => (it.str || '') + (it.hasEOL ? '\n' : ' ')).join('');
+  return markedText(tc.items, await boldFontsOf(page, tc));
 }
 
 async function extractText(doc, first, last, onProgress) {
@@ -562,7 +646,7 @@ async function extractText(doc, first, last, onProgress) {
 async function textForPages(doc, pages, onProgress) {
   const out = [];
   for (let k = 0; k < pages.length; k++) {
-    const n = pages[k], key = `${loadedPdf.key}|${n}`;
+    const n = pages[k], key = `${loadedPdf.key}|${n}|bold1`;
     let rec = await req((await store('pages', 'readonly')).get(key));
     if (!rec) {
       rec = { key, text: await pageText(doc, n) };
@@ -673,7 +757,7 @@ async function addChapterView() {
         id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random(),
         number: Math.max(1, parseInt($('#num').value, 10) || 1),
         title, domain: $('#dom').value, guideline: $('#gl').value.trim(), topics: checkedTopics(),
-        text, pages: [p1, p2], history: [], created: Date.now(),
+        text, boldScan: 1, pages: [p1, p2], history: [], created: Date.now(),
       };
       await putChapter(chapter);
       chapterView(chapter.id);
@@ -704,6 +788,8 @@ QUESTION FORMS (only forms that appear on the real exam; they NEVER change the c
   test types, periodization models, etc.), make some items discriminate between them, with the confusable concept as
   the most tempting distractor (style "contrast").
 Explanations must justify the correct answer and briefly say why the most tempting distractor is wrong.
+In the excerpt, **double asterisks** mark words printed in bold in the textbook (its key terms). They are formatting
+only: never copy asterisks into any question, option or explanation.
 Every question in a set must test a DIFFERENT fact: no two questions may share the same correct answer, no question may
 be a rewording, reversal (asking for the cue given in another stem) or new scenario of another question, and no stem may
 contain or give away the answer to another question. Those variations belong only in altStems.
@@ -801,8 +887,12 @@ const REFERS_TO_FIGURE = /\b(the|this|following) (table|graph|chart|figure|data)
 function cleanQuestions(qs, avoid) {
   const prior = avoid.map(asQ).filter(x => x?.stem);
   const N = optN(), out = [];
-  for (const q of qs) {
+  const unb = x => typeof x === 'string' ? x.replace(/\*\*/g, '') : x;
+  for (let q of qs) {
     if (!q || typeof q.stem !== 'string' || !Array.isArray(q.options)) continue;
+    q = { ...q, stem: unb(q.stem), options: q.options.map(unb), explanation: unb(q.explanation),
+      altStems: Array.isArray(q.altStems) ? q.altStems.map(unb) : [], extraDistractors: Array.isArray(q.extraDistractors) ? q.extraDistractors.map(unb) : [],
+      boldTerm: typeof q.boldTerm === 'string' ? unb(q.boldTerm).trim() : '' };
     const opts = strList(q.options);
     if (opts.length !== q.options.length || opts.length < N) continue;
     const ai = Number(q.answerIndex);
@@ -921,6 +1011,24 @@ async function generateQuiz(src, n, notify) {
   const N = optN();
   const avoid = (src.history || []).map(asQ).filter(x => x?.stem);
   const ansOf = x => Array.isArray(x.options) && Number.isInteger(x.answerIndex) ? x.options[x.answerIndex] : '';
+  const excerpt = excerptFor(src);
+  // Bolded terms in this excerpt. Terms not yet asked about (in history or the saved bank) are listed first, so
+  // every bolded term gets practised over time instead of the same favourites.
+  const terms = boldTerms(excerpt);
+  const covered = new Set(avoid.flatMap(x => [x.boldTerm, ...(x.keyTerms || [])]).filter(Boolean).map(norm));
+  const fresh = terms.filter(t => !covered.has(norm(t))), old = terms.filter(t => covered.has(norm(t)));
+  const termTarget = Math.max(1, Math.round(n * 0.55));
+  const termBlock = terms.length ? `TEXTBOOK KEY TERMS (bold in the textbook; marked **like this** in the excerpt):
+${fresh.length ? `- Not yet practised: ${fresh.slice(0, 80).join('; ')}` : ''}
+${old.length ? `- Already practised (use less often, and only from a new angle): ${old.slice(0, 40).join('; ')}` : ''}
+KEY-TERM EMPHASIS (a light tilt, not a takeover): the real exam does not test vocabulary for its own sake, but bolded
+terms are the textbook's core concepts and real items usually hinge on them. Make about ${termTarget} of the ${qWord(n)}
+hinge on a bolded term or a concept directly tied to it: its mechanism, its practical consequence, applying it in an
+athlete scenario, or telling it apart from a confusable bolded term (ideal "contrast" distractors). Prefer "Not yet
+practised" terms, use each term at most once in this set, and favour what a term DOES or MEANS IN PRACTICE over a bare
+definition (a short definition item is fine only as a recall item). The remaining questions cover other testable outline
+content in the excerpt as usual. The quota, page split and cognitive mix above always take priority over this tilt.
+For EVERY question set "boldTerm" to the exact bolded term it hinges on (copied from the list), or "" if none.` : '';
   const prompt = `${src.header}
 
 TEST GUIDELINE:
@@ -929,12 +1037,13 @@ ${src.guideline || '(not provided — use the main testable concepts in the exce
 ${mixLine(src.mix, n)}
 ${src.quota ? `QUESTION QUOTA (follow exactly; label each question's "topic" with the code in brackets):
 ${Object.entries(src.quota).map(([k, c]) => { const [d, l] = k.split('|'); const t = OUTLINE[d]?.topics.find(x => x[0] === l); return `- [${k}] ${d} ${l}. ${t ? t[1] : ''}: ${qWord(c)}`; }).join('\n')}` : ''}
-${src.pageQuota ? `PAGE FOCUS (back-heavy revision: the student has just learnt the LATEST pages, so weight them most). Follow this split exactly and set "sourcePage" on every question:
+${src.pageQuota ? `PAGE FOCUS (${src.split ? "the student studied TODAY'S pages today and is also reviewing everything studied earlier; spread each group's questions evenly across that group's pages" : 'back-heavy revision: the student has just learnt the LATEST pages, so weight them most'}). Follow this split exactly and set "sourcePage" on every question:
 ${src.pageQuota.map(x => `- ${x.label}: ${qWord(x.n)}`).join('\n')}` : ''}
-${src.mode === 'recent' ? 'Cover the guideline items that appear on those pages; the page split above takes priority.' : 'Spread questions across ALL listed guideline items.'}
-${src.pages?.length && src.mode !== 'recent' ? 'PAGE SPREAD: spread questions evenly across the whole page range, from the first page to the last; do not cluster on any one section.' : ''}
+${isPaged(src) ? 'Cover the guideline items that appear on those pages; the page split above takes priority.' : 'Spread questions across ALL listed guideline items.'}
+${src.pages?.length && !isPaged(src) ? 'PAGE SPREAD: spread questions evenly across the whole page range, from the first page to the last; do not cluster on any one section.' : ''}
 ${src.misconceptions?.length ? `STUDENT MISCONCEPTIONS (from past wrong answers). Where it fits the quota and the excerpt, write NEW questions on related but DIFFERENT facts in which the mistaken idea is the most tempting distractor. Never re-ask the original questions:
 ${src.misconceptions.map(m => '- ' + m).join('\n')}` : ''}
+${termBlock}
 ${settings.figures ? FIGURE_RULE : 'Do not attach any figure; put any data needed in the stem text.'}
 
 Write exactly ${qWord(n)} (NEW multiple-choice, exactly ${N} options each).
@@ -954,7 +1063,7 @@ Do NOT repeat, reword, or recast as a new scenario any of these questions, and d
 ${avoid.length ? avoid.slice(-100).map(x => '- ' + (x.gist ? `[${x.gist}] ` : '') + x.stem + (ansOf(x) ? ' → ' + ansOf(x) : '')).join('\n') : '(none yet)'}
 
 TEXTBOOK EXCERPT:
-${excerptFor(src)}`;
+${excerpt}`;
 
   const q = {
     type: 'OBJECT',
@@ -970,6 +1079,7 @@ ${excerptFor(src)}`;
       extraDistractors: { type: 'ARRAY', items: { type: 'STRING' } },
       sourcePage: { type: 'INTEGER' },
       keyTerms: { type: 'ARRAY', items: { type: 'STRING' } },
+      boldTerm: { type: 'STRING' },
       style: { type: 'STRING', enum: STYLES },
       whyWrong: { type: 'ARRAY', items: { type: 'OBJECT', properties: { option: { type: 'STRING' }, reason: { type: 'STRING' } }, required: ['option', 'reason'] } },
       why: { type: 'OBJECT', properties: { stem: { type: 'STRING' }, options: { type: 'ARRAY', items: { type: 'STRING' } },
@@ -983,7 +1093,7 @@ ${excerptFor(src)}`;
       }, required: ['kind', 'title'] } } : {}),
       ...(src.quota ? { topic: { type: 'STRING', enum: Object.keys(src.quota) } } : {}),
     },
-    required: ['stem', 'options', 'answerIndex', 'explanation','cognitiveLevel', 'subtopic', 'gist', 'altStems', 'extraDistractors', 'keyTerms', 'style', 'whyWrong', 'why', ...(src.quota ? ['topic'] : []), ...(src.mode === 'recent' ? ['sourcePage'] : [])],
+    required: ['stem', 'options', 'answerIndex', 'explanation','cognitiveLevel', 'subtopic', 'gist', 'altStems', 'extraDistractors', 'keyTerms', 'style', 'whyWrong', 'why', ...(src.quota ? ['topic'] : []), ...(isPaged(src) ? ['sourcePage'] : []), ...(terms.length ? ['boldTerm'] : [])],
   };
   const { text, finishReason } = await callGemini({
     systemInstruction: { parts: [{ text: sysPrompt() }] },
@@ -1161,7 +1271,7 @@ function watchBank(pool) {
 // favouring questions you've got wrong, haven't seen yet, or haven't seen for a while.
 const savedQ = q => ({ stem: q.stem, options: q.options, answerIndex: q.answerIndex,
   explanation: q.explanation, cognitiveLevel: q.cognitiveLevel, subtopic: q.subtopic, topic: q.topic, gist: q.gist, sourcePage: q.sourcePage || 0,
-  keyTerms: q.keyTerms || [], style: q.style || '', notes: q.notes || {}, why: q.why || null, ...(q.figure ? { figure: q.figure } : {}) });
+  keyTerms: q.keyTerms || [], boldTerm: q.boldTerm || '', style: q.style || '', notes: q.notes || {}, why: q.why || null, ...(q.figure ? { figure: q.figure } : {}) });
 const baseQ = q => ({ ...savedQ(q), altStems: q.altStems || [], extraDistractors: q.extraDistractors || [] });
 const libTarget = () => Math.max(0, Math.min(300, settings.libSize ?? DEFAULTS.libSize));
 const pagesOf = str => { try { return str ? parsePages(str, 1e6) : []; } catch { return []; } };
@@ -1556,7 +1666,8 @@ async function runQuiz(opts) {
     const last = idx + 1 >= qs.length && !pending();
     const wrongOpts = q.options.filter((_, k) => k !== q.answerIndex);
     $('#after').innerHTML = `
-      <div class="explain"><b>${correct ? 'Correct.' : 'Not quite.'}</b> ${esc(q.explanation)}<div id="notes">${notesBlock(q, wrongOpts)}</div></div>
+      <div class="explain"><b>${correct ? 'Correct.' : 'Not quite.'}</b> ${esc(q.explanation)}
+        ${q.boldTerm ? `<div class="muted" style="margin-top:6px">📌 Textbook key term: <b>${esc(q.boldTerm)}</b>${q.sourcePage ? ` · p. ${q.sourcePage}` : ''}</div>` : ''}<div id="notes">${notesBlock(q, wrongOpts)}</div></div>
       <button type="button" class="primary" id="next">${last ? 'See score' : 'Next'}</button>`;
     $('#next').addEventListener('click', next);
     $('#next').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1641,9 +1752,30 @@ function fmtPages(pages) {
   return out.join(', ');
 }
 
+// Suggested question count. About 0.8 questions per textbook page studied today (dense pages, about 1 key idea each),
+// then enough review questions to reach the chosen split. All-round: grows with the square root of the page count,
+// since review doesn't need one question per page. Capped at the app's maximum (40); exam pace is about 1 min per question.
+function suggestCount(layout, all, today, splitMode) {
+  const cap = n => Math.min(MAX_Q, Math.max(MIN_Q, Math.round(n)));
+  if (layout !== 'split') {
+    if (!all.length) return null;
+    const n = cap(Math.max(10, 4 * Math.sqrt(all.length)));
+    return { n, text: `${qWord(n)} for ${all.length} page${all.length > 1 ? 's' : ''}` };
+  }
+  const todaySet = new Set(today), review = [...new Set(all)].filter(p => !todaySet.has(p));
+  if (!today.length) return null;
+  const share = SPLIT_W[splitMode][1];
+  let tq = Math.min(24, Math.max(5, Math.round(today.length * 0.8)));
+  let rq = review.length ? Math.round(tq * (1 - share) / share) : 0;
+  if (tq + rq > MAX_Q) { const k = MAX_Q / (tq + rq); tq = Math.round(tq * k); rq = MAX_Q - tq; }
+  const n = cap(tq + rq);
+  return { n, text: `${qWord(n)}: about ${tq} on today's ${today.length} page${today.length > 1 ? 's' : ''} + ${rq} review from ${review.length} earlier page${review.length === 1 ? '' : 's'}`,
+    warn: review.length ? '' : 'Add your earlier pages to "All pages studied so far" to get review questions.' };
+}
 async function totdView() {
   setBar('Test of the Day', home);
   const t = await getTotd();
+  const split0 = String(t.mode).startsWith('split');
   const chs = (await allChapters()).filter(c => Array.isArray(c.pages));
   const today = new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
   view.innerHTML = `
@@ -1658,12 +1790,24 @@ async function totdView() {
       <input id="pdf" type="file" accept="application/pdf,.pdf">
       <div class="muted" id="pdfInfo">${esc(await pdfInfoText())}</div>
 
-      <label for="pages">Pages to cover</label>
+      <label id="layLbl">Page setup</label>
+      <div role="radiogroup" aria-labelledby="layLbl">
+        <label class="chk"><input type="radio" name="layout" value="single" ${!split0 ? 'checked' : ''}>
+          <span><b>All-round pages</b><small>One page selector, as before.</small></span></label>
+        <label class="chk"><input type="radio" name="layout" value="split" ${split0 ? 'checked' : ''}>
+          <span><b>Today's pages + everything so far</b><small>New material plus review of what you studied earlier.</small></span></label>
+      </div>
+      <div id="todayBox" ${split0 ? '' : 'hidden'}>
+        <label for="today">Pages studied today</label>
+        <input id="today" value="${esc(t.today || '')}" placeholder="e.g. 85-102" autocomplete="off" inputmode="text">
+      </div>
+      <label for="pages" id="pagesLbl">${split0 ? 'All pages studied so far (today\'s can be included or not)' : 'Pages to cover'}</label>
       <input id="pages" value="${esc(t.pages)}" placeholder="e.g. 45-62, 80-84" autocomplete="off" inputmode="text" aria-describedby="pagesHelp">
       <div class="muted" id="pagesHelp">PDF page positions (as shown by your PDF viewer). Separate ranges with commas.</div>
       ${chs.length ? `<div class="chips" aria-label="Add a chapter's pages">${chs.map(c =>
         `<button type="button" class="chip" data-p="${c.pages[0]}-${c.pages[1]}" title="${esc(c.title)}">+ Ch ${c.number} (${c.pages[0]}-${c.pages[1]})</button>`).join('')}
-        <button type="button" class="chip" id="clearPages">Clear</button></div>` : ''}
+        <button type="button" class="chip" id="clearPages">Clear</button></div>
+        <div class="muted" id="chipHelp">Chapter buttons add to the page box you last tapped.</div>` : ''}
 
       <label>Exam outline topics (optional)</label>
       ${topicPicker(t.topics)}
@@ -1671,13 +1815,20 @@ async function totdView() {
       <textarea id="gl" placeholder="Leave blank to test the main concepts on those pages">${esc(t.guideline)}</textarea>
 
       <label id="modeLbl">Question focus</label>
-      <div role="radiogroup" aria-labelledby="modeLbl">
+      <div role="radiogroup" aria-labelledby="modeLbl" id="splitModes" ${split0 ? '' : 'hidden'}>
+        <label class="chk"><input type="radio" name="smode" value="even" ${t.mode !== 'split-back' ? 'checked' : ''}>
+          <span><b>Even split</b><small>Half from today's pages, half review of earlier pages.</small></span></label>
+        <label class="chk"><input type="radio" name="smode" value="back" ${t.mode === 'split-back' ? 'checked' : ''}>
+          <span><b>Back-heavy</b><small>About 70% from today's pages, 30% review. Best right after a big study day.</small></span></label>
+      </div>
+      <div role="radiogroup" aria-labelledby="modeLbl" id="singleModes" ${split0 ? 'hidden' : ''}>
         <label class="chk"><input type="radio" name="mode" value="balanced" ${t.mode !== 'recent' ? 'checked' : ''}>
           <span><b>Exam-balanced</b><small>Even spread across all your pages, weighted by the official CSCS outline (domain weights + recall/application/analysis mix). Best for exam-style review.</small></span></label>
         <label class="chk"><input type="radio" name="mode" value="recent" ${t.mode === 'recent' ? 'checked' : ''}>
           <span><b>Recent focus (back-heavy)</b><small>About 60% from the last third of your pages, 25% from the middle, 15% from the earliest. Same exam-style question types. Best for locking in what you just learnt.</small></span></label>
       </div>
       ${countPicker()}
+      <div class="card" id="suggest" aria-live="polite" hidden></div>
       <button class="primary" type="submit" id="startBtn">Start test</button>
       <div class="muted center" id="bankInfo" data-key="totd" aria-live="polite"></div>
       <button class="secondary" type="button" id="prepBtn">Prepare for later (make questions now)</button>
@@ -1692,26 +1843,63 @@ async function totdView() {
   const status = $('#status');
   const setStatus = (msg, isErr = false) => { status.textContent = msg; status.className = 'status' + (isErr ? ' error' : ''); };
   const pagesInp = $('#pages');
-  const sigOf = (pages, topics, guideline, mode) => JSON.stringify(mode === 'recent' ? [pages, [...topics].sort(), guideline, 'recent'] : [pages, [...topics].sort(), guideline]);
-  const modeOf = () => view.querySelector('input[name=mode]:checked')?.value === 'recent' ? 'recent' : 'balanced';
+  const sigOf = (pages, topics, guideline, mode, today = '') => JSON.stringify(mode === 'recent' ? [pages, [...topics].sort(), guideline, 'recent']
+    : String(mode).startsWith('split') ? [pages, [...topics].sort(), guideline, mode, today] : [pages, [...topics].sort(), guideline]);
+  const layoutOf = () => view.querySelector('input[name=layout]:checked')?.value === 'split' ? 'split' : 'single';
+  const smodeOf = () => view.querySelector('input[name=smode]:checked')?.value === 'back' ? 'back' : 'even';
+  const modeOf = () => layoutOf() === 'split' ? `split-${smodeOf()}`
+    : view.querySelector('input[name=mode]:checked')?.value === 'recent' ? 'recent' : 'balanced';
+  const todayInp = $('#today');
+  let lastBox = layoutOf() === 'split' && !todayInp.value.trim() ? todayInp : pagesInp;
+  [todayInp, pagesInp].forEach(el => el.addEventListener('focus', () => { lastBox = el; }));
+  // Split layout: today's pages, review pages (everything else studied) and all pages together.
+  const splitOf = () => {
+    if (layoutOf() !== 'split') return null;
+    const today = pagesOf(todayInp.value), set = new Set(today);
+    return { today, review: pagesOf(pagesInp.value).filter(p => !set.has(p)), w: SPLIT_W[smodeOf()] };
+  };
+  const allPagesOf = () => [...new Set([...pagesOf(pagesInp.value), ...(splitOf()?.today || [])])].sort((a, b) => a - b);
+  const sugBox = $('#suggest');
+  const showSuggest = () => {
+    const sp = splitOf(), sg = suggestCount(layoutOf(), allPagesOf(), sp?.today || [], smodeOf());
+    if (!sg) { sugBox.hidden = true; return; }
+    sugBox.hidden = false;
+    sugBox.innerHTML = `<b>💡 Suggested: ${sg.n}</b><div class="muted">${esc(sg.text)} · about ${sg.n} min at exam pace.${sg.warn ? ' ' + esc(sg.warn) : ''}</div>
+      <button type="button" class="secondary" id="useSug">Use ${sg.n} questions</button>`;
+    $('#useSug').addEventListener('click', () => { const q = $('#qn'); q.value = sg.n; q.dispatchEvent(new Event('input')); });
+  };
+  const syncLayout = () => {
+    const sp = layoutOf() === 'split';
+    $('#todayBox').hidden = !sp; $('#splitModes').hidden = !sp; $('#singleModes').hidden = sp;
+    $('#pagesLbl').textContent = sp ? "All pages studied so far (today's can be included or not)" : 'Pages to cover';
+    showSuggest();
+  };
+  view.querySelectorAll('input[name=layout], input[name=smode]').forEach(r => r.addEventListener('change', syncLayout));
+  [todayInp, pagesInp].forEach(el => el.addEventListener('input', showSuggest));
+  syncLayout();
   if (t.bankSig) watchBank(totdPool(t.bankSig));
   const bankNote = () => {
     const el = $('#bankInfo');
     if (!t.bankSig || !el) return;
-    let pages = pagesInp.value.trim();
-    try { pages = fmtPages(parsePages(pages, 1e6)); } catch {}
-    if (sigOf(pages, checkedTopics(), $('#gl').value.trim(), modeOf()) !== t.bankSig)
+    const sp = splitOf();
+    const pages = sp ? fmtPages(allPagesOf()) : (() => { try { return fmtPages(parsePages(pagesInp.value.trim(), 1e6)); } catch { return pagesInp.value.trim(); } })();
+    if (sigOf(pages, checkedTopics(), $('#gl').value.trim(), modeOf(), sp ? fmtPages(sp.today) : '') !== t.bankSig)
       el.textContent = 'New selection: the first questions take a few seconds.';
     else watchBank(totdPool(t.bankSig));
   };
   view.querySelector('#f').addEventListener('input', bankNote);
   view.querySelector('#f').addEventListener('change', bankNote);
 
-  view.querySelectorAll('.chip[data-p]').forEach(b => b.addEventListener('click', () => {
-    const cur = pagesInp.value.trim().replace(/[,;]\s*$/, '');
-    pagesInp.value = cur ? `${cur}, ${b.dataset.p}` : b.dataset.p;
-  }));
-  $('#clearPages')?.addEventListener('click', () => { pagesInp.value = ''; pagesInp.focus(); });
+  view.querySelectorAll('.chip[data-p]').forEach(b => {
+    b.addEventListener('mousedown', e => e.preventDefault()); // keep focus (and lastBox) on the page box
+    b.addEventListener('click', () => {
+      const box = layoutOf() === 'split' ? lastBox : pagesInp;
+      const cur = box.value.trim().replace(/[,;]\s*$/, '');
+      box.value = cur ? `${cur}, ${b.dataset.p}` : b.dataset.p;
+      showSuggest(); bankNote();
+    });
+  });
+  $('#clearPages')?.addEventListener('click', () => { const box = layoutOf() === 'split' ? lastBox : pagesInp; box.value = ''; box.focus(); showSuggest(); });
   $('#resetBtn')?.addEventListener('click', async () => {
     if (!confirm('Clear answered-question history for Test of the Day?')) return;
     await updateRec('meta', 'totd', r => r ? (r.history = [], r) : null); totdView();
@@ -1730,12 +1918,12 @@ async function totdView() {
   const totdOpts = (pool, count) => ({
     title: 'Test of the Day', back: totdView, backLabel: 'Back to Test of the Day', count, pool,
     record: entry => pool.update(r => { r.history = [...(r.history || []), entry].slice(-500); r.lastRun = Date.now(); return r; }),
-    scope: () => pagesScope(pagesOf(pagesInp.value)),
-    bias: () => recentBias(pagesOf(pagesInp.value), modeOf()),
+    scope: () => pagesScope(allPagesOf()),
+    bias: () => recentBias(allPagesOf(), modeOf(), splitOf()),
   });
   $('#reviewBtn').addEventListener('click', () => startOffline(totdOpts(totdPool(t.bankSig || ''), getCount())));
-  const libNote = () => showLib(pagesScope(pagesOf(pagesInp.value)));
-  pagesInp.addEventListener('input', libNote); libNote();
+  const libNote = () => showLib(pagesScope(allPagesOf()));
+  [pagesInp, todayInp].forEach(el => el.addEventListener('input', libNote)); libNote();
   view.querySelectorAll('.chip').forEach(b => b.addEventListener('click', () => setTimeout(libNote)));
   $('#f').addEventListener('submit', e => { e.preventDefault(); go(true); });
   $('#prepBtn').addEventListener('click', () => go(false));
@@ -1745,7 +1933,7 @@ async function totdView() {
     const btn = $('#startBtn');
     // Offline: skip the PDF and the AI, go straight to the offline bank for these pages.
     const offlineRun = () => {
-      const pages = pagesOf(pagesInp.value);
+      const pages = allPagesOf();
       if (!pages.length) return setStatus('Enter the pages to cover, e.g. 45-62, 80.', true);
       if (!start) return setStatus("You're offline. Connect to the internet to make new questions.", true);
       t.pages = fmtPages(pages);
@@ -1755,19 +1943,31 @@ async function totdView() {
     if (!isOnline()) return offlineRun();
     let doc;
     try { doc = await ensurePdf(setStatus); } catch (err) {
-      if (start && await libCount(pagesScope(pagesOf(pagesInp.value)))) return offlineRun();
+      if (start && await libCount(pagesScope(allPagesOf()))) return offlineRun();
       return setStatus('Could not open the saved PDF: ' + err.message, true);
     }
     if (!doc) return setStatus('Pick your textbook PDF first.', true);
-    let pages;
-    try { pages = parsePages(pagesInp.value, doc.numPages); } catch (err) { return setStatus(err.message, true); }
+    let pages, split = null;
+    try {
+      if (layoutOf() === 'split') {
+        if (!todayInp.value.trim()) throw new Error("Enter the pages you studied today, e.g. 85-102.");
+        const today = parsePages(todayInp.value, doc.numPages), set = new Set(today);
+        const earlier = pagesInp.value.trim() ? parsePages(pagesInp.value, doc.numPages) : [];
+        const review = earlier.filter(p => !set.has(p));
+        if (!review.length) throw new Error('Add the earlier pages you studied to "All pages studied so far", or switch to All-round pages.');
+        split = { today, review, w: SPLIT_W[smodeOf()] };
+        pages = [...new Set([...earlier, ...today])].sort((a, b) => a - b);
+        todayInp.value = fmtPages(today);
+      } else pages = parsePages(pagesInp.value, doc.numPages);
+    } catch (err) { return setStatus(err.message, true); }
     const count = getCount();
+    t.today = split ? fmtPages(split.today) : (t.today || '');
     t.pages = fmtPages(pages);
     t.topics = checkedTopics();
     t.guideline = $('#gl').value.trim();
     t.mode = modeOf();
     pagesInp.value = t.pages;
-    const sig = sigOf(t.pages, t.topics, t.guideline, t.mode);
+    const sig = sigOf(t.pages, t.topics, t.guideline, t.mode, split ? t.today : '');
     const pool = totdPool(sig);
     const totdRun = () => {
       if (start) return runQuiz(totdOpts(pool, count));
@@ -1781,11 +1981,11 @@ async function totdView() {
     };
     // Same pages as last time and questions already saved: skip reading the PDF entirely.
     const cur = await getTotd();
-    if (cur.bankSig === sig && cur.src) {
-      await updateRec('meta', 'totd', r => Object.assign(r, { pages: t.pages, topics: t.topics, guideline: t.guideline, mode: t.mode }));
+    if (cur.bankSig === sig && cur.src?.boldScan) {
+      await updateRec('meta', 'totd', r => Object.assign(r, { pages: t.pages, today: t.today, topics: t.topics, guideline: t.guideline, mode: t.mode }));
       return totdRun();
     }
-    await updateRec('meta', 'totd', r => Object.assign(r || { id: 'totd', history: [] }, { pages: t.pages, topics: t.topics, guideline: t.guideline, mode: t.mode }));
+    await updateRec('meta', 'totd', r => Object.assign(r || { id: 'totd', history: [] }, { pages: t.pages, today: t.today, topics: t.topics, guideline: t.guideline, mode: t.mode }));
 
     btn.disabled = true;
     let text;
@@ -1800,8 +2000,9 @@ async function totdView() {
     const mix = (domains.length ? domains : Object.keys(OUTLINE))
       .map(d => OUTLINE[d].mix).reduce((a, m) => a.map((v, i) => v + m[i]), [0, 0, 0]);
     const src = {
-      header: `TEST OF THE DAY (revision) — textbook pages ${t.pages}\nEXAM DOMAIN(S): ${domains.length ? domains.join(', ') : 'any; identify the relevant CSCS domain from the excerpt'}\nFOCUS: ${t.mode === 'recent' ? 'recent (back-heavy, latest pages weighted most)' : 'exam-balanced (even spread)'}`,
-      guideline: t.guideline, mix, text, mode: t.mode, pages,
+      header: `TEST OF THE DAY (revision) — textbook pages ${t.pages}\nEXAM DOMAIN(S): ${domains.length ? domains.join(', ') : 'any; identify the relevant CSCS domain from the excerpt'}\nFOCUS: ${split ? `today's pages ${t.today} (${Math.round(split.w[1] * 100)}%) + review of earlier pages (${Math.round(split.w[0] * 100)}%)`
+        : t.mode === 'recent' ? 'recent (back-heavy, latest pages weighted most)' : 'exam-balanced (even spread)'}`,
+      guideline: t.guideline, mix, text, mode: t.mode, pages, boldScan: 1, ...(split ? { split } : {}),
     };
     // New selection: save its text and start a fresh question bank for it.
     await updateRec('meta', 'totd', r => Object.assign(r, { src, bankSig: sig, bank: [] }));
