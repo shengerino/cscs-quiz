@@ -59,6 +59,7 @@
   details.pick summary { font-weight: 600; cursor: pointer; }
   .chk { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; margin: 10px 0 0; }
   .chk input { width: auto; margin-top: 3px; }
+  .chk small { display: block; color: var(--muted); font-size: 13px; margin-top: 2px; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .status { margin-top: 10px; font-size: 14px; color: var(--muted); min-height: 1.4em; }
   .error { color: var(--bad-line); }
@@ -97,6 +98,23 @@
   .mix .tb { font-weight: 700; font-size: 14px; margin-top: 10px; }
   .mix ul { margin: 4px 0 0; padding-left: 20px; }
   .mix li { font-size: 14px; color: var(--muted); margin: 2px 0; }
+  .notes { margin-top: 10px; font-size: 14px; }
+  .notes ul { margin: 4px 0 0; padding-left: 18px; }
+  .notes li { margin: 4px 0; }
+  .fig { margin: 0 0 14px; overflow-x: auto; }
+  .fig .cap { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
+  .fig table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  .fig th, .fig td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; }
+  .fig th { background: var(--bg); }
+  .fig svg { width: 100%; max-width: 480px; height: auto; display: block; color: var(--text); }
+  .fig details { font-size: 13px; margin-top: 4px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; margin-top: 4px; }
+  .legend svg { width: 28px; height: 10px; display: inline; vertical-align: middle; }
+  .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 4px; }
+  .bar div { height: 100%; background: var(--accent); }
+  .trow { padding: 9px 0; border-bottom: 1px solid var(--line); }
+  .trow:last-child { border-bottom: 0; }
+  .trow .muted { font-size: 13px; }
   button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
     outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
@@ -112,7 +130,7 @@
 <script type="module">
 // ---------- Config ----------
 // App version shown on the home page. Bump by 1 with every update.
-const APP_VERSION = 1;
+const APP_VERSION = 3;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.min.mjs';
 const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.worker.min.mjs';
 
@@ -196,8 +214,8 @@ function topicShares(keys) {
 }
 // Hands out n questions to whichever topics are furthest below their share, counting what is
 // already in the bank / recent history, so small batches rotate instead of always hitting the same topics.
-function allocate(keys, n, counts = {}) {
-  const shares = topicShares(keys);
+function allocate(keys, n, counts = {}) { return allocShares(topicShares(keys), n, counts); }
+function allocShares(shares, n, counts = {}) {
   if (!shares.length || n <= 0) return null;
   const c = shares.map(([k]) => counts[k] || 0);
   let total = c.reduce((a, b) => a + b, 0);
@@ -219,8 +237,63 @@ function topicCounts(qs) {
 }
 // Adds a per-topic quota to a generation request. `already` = questions already made/answered for this pool.
 function withQuota(src, n, already) {
+  if (src.mode === 'recent') {
+    const pageQuota = pageQuotaFor(src.pages, n, already);
+    return pageQuota ? { ...src, pageQuota } : src;
+  }
   const quota = allocate(src.topics || [], n, topicCounts(already));
   return quota ? { ...src, quota } : src;
+}
+// ---------- Test of the Day focus modes ----------
+// 'balanced': questions spread evenly over every selected page, weighted by the official CSCS outline.
+// 'recent'  : back-heavy. Most questions come from the LAST pages you selected (what you just learnt).
+const RECENT_WEIGHTS = [0.15, 0.25, 0.6]; // earliest, middle, latest third of the selected pages
+function pageBands(pages) {
+  const L = (pages || []).length;
+  if (!L) return [];
+  const cut = [0, Math.round(L / 3), Math.round(2 * L / 3), L];
+  return [0, 1, 2].map(i => ({ name: ['earliest', 'middle', 'latest'][i], pages: pages.slice(cut[i], cut[i + 1]), w: RECENT_WEIGHTS[i] }))
+    .filter(b => b.pages.length);
+}
+const bandOf = (bands, p) => bands.findIndex(b => b.pages.includes(Number(p)));
+const pageOfQ = q => Number(q?.sourcePage || q?.page || q?.q?.sourcePage || 0);
+// Splits n questions across the bands, topping up whichever band is furthest behind (counting what's already made).
+function pageQuotaFor(pages, n, already = []) {
+  const bands = pageBands(pages);
+  if (bands.length < 2) return null;
+  const tot = bands.reduce((a, b) => a + b.w, 0);
+  const counts = {};
+  already.forEach(q => { const i = bandOf(bands, pageOfQ(q)); if (i >= 0) counts[i] = (counts[i] || 0) + 1; });
+  const out = allocShares(bands.map((b, i) => [String(i), b.w / tot]), n, counts) || {};
+  return bands.map((b, i) => ({ label: `${b.name} pages (${fmtPages(b.pages)})`, n: out[i] || 0 })).filter(x => x.n);
+}
+// Offline mix: in recent mode, favour questions from the latest pages.
+function recentBias(pages, mode) {
+  if (mode !== 'recent') return null;
+  const bands = pageBands(pages);
+  if (bands.length < 2) return null;
+  return e => { const i = bandOf(bands, e.page); return i < 0 ? 0 : bands[i].w * 8; };
+}
+// Excerpt sent to the AI. Recent mode gives the latest pages most of the space; page markers are kept intact.
+function excerptFor(src, maxChars = 40000) {
+  const text = src.text || '';
+  const bands = src.mode === 'recent' ? pageBands(src.pages) : [];
+  if (bands.length < 2 || text.length <= maxChars) return randomExcerpt(text, maxChars);
+  const parts = text.split(/\[Page (\d+)\]/), byPage = new Map();
+  for (let i = 1; i < parts.length; i += 2) byPage.set(Number(parts[i]), `[Page ${parts[i]}]` + (parts[i + 1] || ''));
+  if (!byPage.size) return randomExcerpt(text, maxChars);
+  const tot = bands.reduce((a, b) => a + b.w, 0);
+  return bands.map(b => pagesExcerpt(b.pages.filter(p => byPage.has(p)).map(p => byPage.get(p)), Math.floor(maxChars * b.w / tot)))
+    .filter(Boolean).join('\n…\n');
+}
+function pagesExcerpt(list, budget) {
+  const all = list.join('\n');
+  if (all.length <= budget) return all;
+  const k = Math.max(1, Math.min(list.length, Math.floor(budget / (all.length / list.length))));
+  const step = list.length / k, off = Math.random() * step, idx = new Set();
+  for (let j = 0; j < k; j++) idx.add(Math.min(list.length - 1, Math.floor(off + j * step)));
+  const each = Math.ceil(budget / idx.size);
+  return [...idx].sort((a, b) => a - b).map(i => list[i].slice(0, each)).join('\n…\n');
 }
 function guidelineFor(keys) {
   return keys.map(k => {
@@ -251,9 +324,13 @@ function wirePicker() {
 }
 const checkedTopics = () => [...view.querySelectorAll('input[name=topic]:checked')].map(i => i.value);
 
-const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '', count: 22, bankSize: 30, libSize: 80 };
+const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '', count: 22, bankSize: 30, libSize: 80, optCount: 3, figures: true };
 const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('cscs-settings') || '{}'));
 const saveSettings = () => localStorage.setItem('cscs-settings', JSON.stringify(settings));
+// Answer options per question. The current CSCS exam uses 3; switch to 4 in Settings if your official materials differ.
+const optN = () => settings.optCount === 4 ? 4 : 3;
+const LETTERS = 'ABCD';
+const strList = a => (Array.isArray(a) ? a : []).filter(x => typeof x === 'string' && x.trim()).map(x => x.trim());
 
 // ---------- Helpers ----------
 const view = document.getElementById('view');
@@ -313,7 +390,7 @@ async function updateRec(name, key, fn) {
   });
 }
 async function getTotd() {
-  return Object.assign({ id: 'totd', pages: '', topics: [], guideline: '', history: [], lastRun: null }, await getMeta('totd') || {});
+  return Object.assign({ id: 'totd', pages: '', topics: [], guideline: '', mode: 'balanced', history: [], lastRun: null }, await getMeta('totd') || {});
 }
 async function allChapters() { return (await req((await os('readonly')).getAll())).sort((a, b) => a.number - b.number); }
 async function getChapter(id) { return req((await os('readonly')).get(id)); }
@@ -367,7 +444,10 @@ async function home() {
   let h = '';
   if (!settings.apiKey) h += `<div class="card warn">Add your Gemini API key in <b>Settings</b> (top right) first.</div>`;
   h += `<button type="button" class="totd" id="totdBtn"><b>📅 Test of the Day</b><small>${totd.pages
-    ? `Last covered pages ${esc(totd.pages)} · tap to change pages and start` : 'Pick any pages to revise, every time'}</small></button>`;
+    ? `Last covered pages ${esc(totd.pages)}${totd.mode === 'recent' ? ' (recent focus)' : ''} · tap to change pages and start` : 'Pick any pages to revise, every time'}</small></button>`;
+  const lib = await libAll().catch(() => []);
+  const dueN = lib.filter(e => isDue(e)).length, leechN = lib.filter(e => e.leech).length;
+  h += `<button type="button" class="row" id="revBtn"><b>🧠 Review &amp; progress</b><small>${dueN ? `📌 ${qWord(dueN)} due today` : 'Nothing due today'}${leechN ? ` · ${leechN} leech${leechN === 1 ? '' : 'es'} to re-read` : ''} · weak topics · mixed review</small></button>`;
   if (!chs.length) h += `<div class="card muted">No chapters yet. Tap <b>+ Add chapter</b> to import one from your textbook PDF.</div>`;
   for (const d of DOMAINS) {
     const items = chs.filter(c => c.domain === d.name);
@@ -380,7 +460,8 @@ async function home() {
   h += `<button type="button" class="primary" id="addBtn">+ Add chapter</button>`;
   h += `<div class="ver" aria-label="App version ${APP_VERSION}"><span class="p">$</span> cscs-quiz --version<br>ver. ${APP_VERSION}</div>`;
   view.innerHTML = h;
-  view.querySelectorAll('.row').forEach(b => b.addEventListener('click', () => chapterView(b.dataset.id)));
+  view.querySelectorAll('.row[data-id]').forEach(b => b.addEventListener('click', () => chapterView(b.dataset.id)));
+  $('#revBtn').addEventListener('click', reviewView);
   $('#addBtn').addEventListener('click', addChapterView);
   $('#totdBtn').addEventListener('click', totdView);
 }
@@ -604,15 +685,37 @@ async function addChapterView() {
 }
 
 // ---------- AI question generation (Gemini) ----------
-const SYSTEM = `You write practice items for the NSCA CSCS (Certified Strength and Conditioning Specialist) exam.
-Every question must be answerable from the provided textbook excerpt and must test a competency in the given exam guideline.
-Rules: one best answer; exactly four options; plausible distractors; no "all of the above" or "none of the above";
-cover as many different subtopics as possible; explanations must justify the correct answer and briefly say why the
-most tempting distractor is wrong; never refer to option letters or positions in explanations.
-Every question in a set must test a DIFFERENT fact: no two questions may share the same correct answer, and no question
-may be a rewording or a new scenario of another question (those variations belong only in altStems).
-Before answering, compare the "gist" of every question: if two gists describe the same fact, replace one with a question on
-a different fact from the excerpt.`;
+const sysPrompt = () => `You write practice items for the NSCA CSCS (Certified Strength and Conditioning Specialist) exam.
+Items must look, read and behave exactly like real CSCS exam items. Every question must be answerable from the provided
+textbook excerpt and must test a competency in the given exam guideline (the NSCA Detailed Content Outline). Never test
+anything outside the outline.
+EXAM FORMAT (match it exactly): standalone, single-best-answer multiple choice with exactly ${optN()} options; the stem is a
+complete question; key qualifiers in capitals when used (MOST, BEST, PRIMARY, FIRST, GREATEST); options parallel in grammar
+and similar in length; no "all of the above", "none of the above", "both of the above", combination (I and II only) or
+true/false options; no trick wording; never refer to option letters or positions.
+QUESTION FORMS (only forms that appear on the real exam; they NEVER change the cognitive mix or quotas you are given):
+- recall: direct knowledge of a fact, term, value or guideline. Style "recall", or "contrast" when it separates two
+  easily confused concepts.
+- application: a realistic athlete, client, team or coaching scenario where the concept must be applied (vary the sport,
+  age, sex, training status, setting and season phase). Style "scenario" or "contrast".
+- analysis: integrate two or more concepts (cause -> effect across systems, e.g. how one variable changes another during
+  exercise) or interpret data / program details to choose the best decision. Style "link" or "data".
+- Where the excerpt teaches easily confused concepts (fiber types, muscle actions, energy systems, motivation types,
+  test types, periodization models, etc.), make some items discriminate between them, with the confusable concept as
+  the most tempting distractor (style "contrast").
+Explanations must justify the correct answer and briefly say why the most tempting distractor is wrong.
+Every question in a set must test a DIFFERENT fact: no two questions may share the same correct answer, no question may
+be a rewording, reversal (asking for the cue given in another stem) or new scenario of another question, and no stem may
+contain or give away the answer to another question. Those variations belong only in altStems.
+Before answering, compare the "gist" and "keyTerms" of every question: if two describe the same fact, replace one with a
+question on a different fact from the excerpt.`;
+const FIGURE_RULE = `DATA FIGURES: only when an application or analysis item genuinely requires interpreting data that the outline covers
+(assessment/test results and trends, descriptive statistics, research findings, physiological responses to exercise),
+present the data as a "figure" (kind "table", or a simple "line" or "bar" graph) instead of listing numbers in the stem.
+At most 1 in every 6 questions. Values must be realistic and consistent with the textbook. The stem must refer to
+"the table" or "the graph", and every altStem must refer to the same figure. Line graphs: numeric x and y per series.
+Bar graphs: "columns" are the category labels and each series has one y value per column. Tables: "columns" are headers
+and each row has one cell per column. Otherwise omit "figure".`;
 
 function randomExcerpt(text, maxChars) {
   if (text.length <= maxChars) return text;
@@ -638,41 +741,94 @@ function fp(q) {
   let f = fpCache.get(q);
   if (!f) {
     const ans = Array.isArray(q.options) && Number.isInteger(q.answerIndex) ? q.options[q.answerIndex] : '';
-    f = { ans: toks(ans), gist: toks(q.gist), stems: [q.stem, ...(q.altStems || [])].filter(Boolean).map(toks) };
+    const stems = [q.stem, ...(q.altStems || [])].filter(Boolean).map(toks);
+    const gist = toks(q.gist), terms = toks((q.keyTerms || []).join(' '));
+    const ctx = new Set([...stems.flatMap(x => [...x]), ...gist]);
+    f = { ans: toks(ans), gist, stems, terms, ctx, about: new Set([...gist, ...terms]) };
     fpCache.set(q, f);
   }
   return f;
 }
+// Treats paraphrases as repeats: same answer, same fact, reworded stem, same concept set,
+// the same fact asked in reverse, or one stem giving away another question's answer.
 function isDup(a, b) {
   const A = fp(a), B = fp(b);
-  if (jac(A.ans, B.ans) >= 0.8) return true;          // same correct answer
-  if (Math.min(A.ans.size, B.ans.size) >= 2 && ovl(A.ans, B.ans) >= 1) return true; // one answer contains the other
-  if (jac(A.gist, B.gist) >= 0.6) return true;        // tests the same fact
+  if (jac(A.ans, B.ans) >= 0.8) return true;                                          // same correct answer
+  if (Math.min(A.ans.size, B.ans.size) >= 2 && ovl(A.ans, B.ans) >= 1) return true;   // one answer contains the other
+  if (jac(A.gist, B.gist) >= 0.6) return true;                                        // tests the same fact
+  if (Math.min(A.gist.size, B.gist.size) >= 3 && ovl(A.gist, B.gist) >= 0.8) return true;
+  if (Math.min(A.terms.size, B.terms.size) >= 2 && jac(A.terms, B.terms) >= 0.67) return true; // same concepts
   for (const x of A.stems) for (const y of B.stems) if (jac(x, y) >= 0.5) return true; // reworded stem
+  const inCtx = (ans, ctx) => ans.size >= 1 && ovl(ans, ctx) >= 1 && [...ans].every(w => ctx.has(w));
+  if (inCtx(A.ans, B.ctx) && inCtx(B.ans, A.ctx)) return true;                       // same fact, asked in reverse
+  if (A.ans.size >= 2 && inCtx(A.ans, B.ctx) && jac(A.about, B.about) >= 0.3) return true; // B's stem gives away A
+  if (B.ans.size >= 2 && inCtx(B.ans, A.ctx) && jac(A.about, B.about) >= 0.3) return true;
   return false;
 }
 const dupOf = (q, list) => list.some(o => o && o !== q && isDup(q, o));
 const asQ = h => h?.q?.stem ? h.q : h;
 
+const STYLES = ['recall', 'scenario', 'contrast', 'link', 'data'];
+function cleanWhy(w) {
+  if (!w || typeof w.stem !== 'string' || !w.stem.trim()) return null;
+  const o = strList(w.options), a = Number(w.answerIndex);
+  if (o.length < 2 || o.length !== (w.options || []).length || !Number.isInteger(a) || a < 0 || a >= o.length) return null;
+  if (new Set(o.map(norm)).size !== o.length) return null;
+  const c = o[a], options = shuffle([c, ...o.filter((_, i) => i !== a).slice(0, optN() - 1)]);
+  return { stem: w.stem.trim(), options, answerIndex: options.indexOf(c), explanation: String(w.explanation || '').trim() };
+}
+function cleanFigure(f) {
+  if (!f || typeof f !== 'object' || !f.kind) return null;
+  const kind = f.kind, title = String(f.title || '').trim();
+  if (kind === 'table') {
+    const columns = strList(f.columns);
+    const rows = (Array.isArray(f.rows) ? f.rows : []).map(r => (Array.isArray(r?.cells) ? r.cells : Array.isArray(r) ? r : []).map(x => String(x ?? '').trim()));
+    if (columns.length < 2 || !rows.length || rows.length > 12 || rows.some(r => r.length !== columns.length)) return null;
+    return { kind, title, columns, rows };
+  }
+  const series = (Array.isArray(f.series) ? f.series : []).slice(0, 4).map(x => ({ name: String(x?.name || '').trim(),
+    x: (Array.isArray(x?.x) ? x.x : []).map(Number), y: (Array.isArray(x?.y) ? x.y : []).map(Number) }));
+  if (!series.length || series.some(x => x.y.length < 2 || x.y.length > 20 || x.y.some(v => !Number.isFinite(v)))) return null;
+  const base = { kind, title, xLabel: String(f.xLabel || '').trim(), yLabel: String(f.yLabel || '').trim(), series };
+  if (kind === 'line') return series.some(x => x.x.length !== x.y.length || x.x.some(v => !Number.isFinite(v))) ? null : base;
+  if (kind === 'bar') {
+    const columns = strList(f.columns);
+    return columns.length < 2 || series.some(x => x.y.length !== columns.length) ? null : { ...base, columns };
+  }
+  return null;
+}
+const REFERS_TO_FIGURE = /\b(the|this|following) (table|graph|chart|figure|data)\b/i;
 function cleanQuestions(qs, avoid) {
   const prior = avoid.map(asQ).filter(x => x?.stem);
-  const out = [];
+  const N = optN(), out = [];
   for (const q of qs) {
-    if (!q || typeof q.stem !== 'string' || !Array.isArray(q.options) || q.options.length !== 4) continue;
+    if (!q || typeof q.stem !== 'string' || !Array.isArray(q.options)) continue;
+    const opts = strList(q.options);
+    if (opts.length !== q.options.length || opts.length < N) continue;
     const ai = Number(q.answerIndex);
-    if (!Number.isInteger(ai) || ai < 0 || ai > 3) continue;
+    if (!Number.isInteger(ai) || ai < 0 || ai >= opts.length) continue;
     const key = norm(q.stem);
     if (!key) continue;
-    if (new Set(q.options.map(norm)).size !== 4) continue;
-    const correct = q.options[ai];
-    const options = shuffle([...q.options]);
-    const strs = a => (Array.isArray(a) ? a : []).filter(x => typeof x === 'string' && x.trim()).map(x => x.trim());
-    const taken = new Set(q.options.map(norm));
-    const altStems = strs(q.altStems).filter(x => norm(x) !== key).slice(0, 3);
-    const extraDistractors = strs(q.extraDistractors).filter(x => { const k = norm(x); if (!k || taken.has(k)) return false; taken.add(k); return true; }).slice(0, 4);
+    if (new Set(opts.map(norm)).size !== opts.length) continue;
+    if (opts.some(o => /\b(all|none|both) of the (above|following)\b|^(true|false)$/i.test(o))) continue;
+    const correct = opts[ai], wrongAll = opts.filter((_, i) => i !== ai);
+    const options = shuffle([correct, ...wrongAll.slice(0, N - 1)]);
+    const taken = new Set(options.map(norm));
+    const extraDistractors = [...wrongAll.slice(N - 1), ...strList(q.extraDistractors)]
+      .filter(x => { const k = norm(x); if (!k || taken.has(k) || /\b(all|none|both) of the\b/i.test(x)) return false; taken.add(k); return true; }).slice(0, 6);
+    const altStems = strList(q.altStems).filter(x => norm(x) !== key).slice(0, 3);
+    const notes = {};
+    for (const w of Array.isArray(q.whyWrong) ? q.whyWrong : [])
+      if (typeof w?.option === 'string' && typeof w?.reason === 'string' && w.reason.trim()) notes[norm(w.option)] = w.reason.trim();
+    delete notes[norm(correct)];
+    const figure = cleanFigure(q.figure);
+    if (!figure && [q.stem, ...altStems].some(x => REFERS_TO_FIGURE.test(x))) continue; // needs a figure it didn't get
     const sp = Number(q.sourcePage);
-    const c = { ...q, options, answerIndex: options.indexOf(correct), altStems, extraDistractors,
+    const c = { ...q, options, answerIndex: options.indexOf(correct), altStems, extraDistractors, notes,
+      why: cleanWhy(q.why), figure, style: STYLES.includes(q.style) ? q.style : '', keyTerms: strList(q.keyTerms).slice(0, 4),
       sourcePage: Number.isInteger(sp) && sp > 0 ? sp : 0, _lib: key };
+    delete c.whyWrong;
+    if (!c.figure) delete c.figure;
     if (dupOf(c, prior) || dupOf(c, out)) continue;
     out.push(c);
   }
@@ -762,6 +918,7 @@ function mixLine(m, n) {
 
 // src = { header, guideline, mix, text, history }
 async function generateQuiz(src, n, notify) {
+  const N = optN();
   const avoid = (src.history || []).map(asQ).filter(x => x?.stem);
   const ansOf = x => Array.isArray(x.options) && Number.isInteger(x.answerIndex) ? x.options[x.answerIndex] : '';
   const prompt = `${src.header}
@@ -772,14 +929,24 @@ ${src.guideline || '(not provided — use the main testable concepts in the exce
 ${mixLine(src.mix, n)}
 ${src.quota ? `QUESTION QUOTA (follow exactly; label each question's "topic" with the code in brackets):
 ${Object.entries(src.quota).map(([k, c]) => { const [d, l] = k.split('|'); const t = OUTLINE[d]?.topics.find(x => x[0] === l); return `- [${k}] ${d} ${l}. ${t ? t[1] : ''}: ${qWord(c)}`; }).join('\n')}` : ''}
-Spread questions across ALL listed guideline items.
+${src.pageQuota ? `PAGE FOCUS (back-heavy revision: the student has just learnt the LATEST pages, so weight them most). Follow this split exactly and set "sourcePage" on every question:
+${src.pageQuota.map(x => `- ${x.label}: ${qWord(x.n)}`).join('\n')}` : ''}
+${src.mode === 'recent' ? 'Cover the guideline items that appear on those pages; the page split above takes priority.' : 'Spread questions across ALL listed guideline items.'}
+${src.pages?.length && src.mode !== 'recent' ? 'PAGE SPREAD: spread questions evenly across the whole page range, from the first page to the last; do not cluster on any one section.' : ''}
+${src.misconceptions?.length ? `STUDENT MISCONCEPTIONS (from past wrong answers). Where it fits the quota and the excerpt, write NEW questions on related but DIFFERENT facts in which the mistaken idea is the most tempting distractor. Never re-ask the original questions:
+${src.misconceptions.map(m => '- ' + m).join('\n')}` : ''}
+${settings.figures ? FIGURE_RULE : 'Do not attach any figure; put any data needed in the stem text.'}
 
-Write exactly ${qWord(n)} (NEW multiple-choice).
+Write exactly ${qWord(n)} (NEW multiple-choice, exactly ${N} options each).
 For EVERY question give a "gist": 5-10 words naming the single fact or skill it tests, WITHOUT giving away the answer
 (e.g. "Main energy system for efforts under 10 seconds"). Every gist in the set must be about a different fact.
-For EVERY question also give (these build an offline practice bank that remixes questions):
-- altStems: 2 alternative versions of the stem that test the same concept and have the SAME correct option: one reworded, one recast as a different realistic athlete/coaching scenario. All four original options must still make sense, and the correct option must remain the single best answer.
-- extraDistractors: 3 more plausible but definitely wrong options in the same style and length as the others.
+For EVERY question also give:
+- keyTerms: 2-4 short terms naming the concepts tested (e.g. "stroke volume", "VO2max").
+- style: recall, scenario, contrast, link or data (see QUESTION FORMS).
+- altStems: 3 alternative stems that test the same concept and have the SAME correct option: one reworded; two recast as DIFFERENT realistic scenarios (change the sport, athlete population, setting or season phase). Every option must still make sense with each stem, and the correct option must remain the single best answer.
+- extraDistractors: 4 more plausible but definitely wrong options in the same style and length as the others.
+- whyWrong: for EVERY wrong option AND EVERY extraDistractor, one specific sentence on why it is wrong for this question ("option" must copy the option text exactly).
+- why: a separate ${N}-option item, in the same exam style, asking which statement BEST explains WHY the correct answer is correct (the underlying mechanism or principle), with its own explanation. Its options must not repeat the main options.
 - sourcePage: the [Page N] number where the answer is found, or 0 if there are no page markers.
 Keep the explanation general enough to fit every stem version.
 NO REPEATS: each of the ${qWord(n)} must test a different fact, and no two may share the same correct answer.
@@ -787,7 +954,7 @@ Do NOT repeat, reword, or recast as a new scenario any of these questions, and d
 ${avoid.length ? avoid.slice(-100).map(x => '- ' + (x.gist ? `[${x.gist}] ` : '') + x.stem + (ansOf(x) ? ' → ' + ansOf(x) : '')).join('\n') : '(none yet)'}
 
 TEXTBOOK EXCERPT:
-${randomExcerpt(src.text, 40000)}`;
+${excerptFor(src)}`;
 
   const q = {
     type: 'OBJECT',
@@ -802,12 +969,24 @@ ${randomExcerpt(src.text, 40000)}`;
       altStems: { type: 'ARRAY', items: { type: 'STRING' } },
       extraDistractors: { type: 'ARRAY', items: { type: 'STRING' } },
       sourcePage: { type: 'INTEGER' },
+      keyTerms: { type: 'ARRAY', items: { type: 'STRING' } },
+      style: { type: 'STRING', enum: STYLES },
+      whyWrong: { type: 'ARRAY', items: { type: 'OBJECT', properties: { option: { type: 'STRING' }, reason: { type: 'STRING' } }, required: ['option', 'reason'] } },
+      why: { type: 'OBJECT', properties: { stem: { type: 'STRING' }, options: { type: 'ARRAY', items: { type: 'STRING' } },
+        answerIndex: { type: 'INTEGER' }, explanation: { type: 'STRING' } }, required: ['stem', 'options', 'answerIndex', 'explanation'] },
+      ...(settings.figures ? { figure: { type: 'OBJECT', properties: {
+        kind: { type: 'STRING', enum: ['table', 'line', 'bar'] }, title: { type: 'STRING' }, xLabel: { type: 'STRING' }, yLabel: { type: 'STRING' },
+        columns: { type: 'ARRAY', items: { type: 'STRING' } },
+        rows: { type: 'ARRAY', items: { type: 'OBJECT', properties: { cells: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['cells'] } },
+        series: { type: 'ARRAY', items: { type: 'OBJECT', properties: { name: { type: 'STRING' }, x: { type: 'ARRAY', items: { type: 'NUMBER' } },
+          y: { type: 'ARRAY', items: { type: 'NUMBER' } } }, required: ['name', 'y'] } },
+      }, required: ['kind', 'title'] } } : {}),
       ...(src.quota ? { topic: { type: 'STRING', enum: Object.keys(src.quota) } } : {}),
     },
-    required: ['stem', 'options', 'answerIndex', 'explanation','cognitiveLevel', 'subtopic', 'gist', 'altStems', 'extraDistractors', ...(src.quota ? ['topic'] : [])],
+    required: ['stem', 'options', 'answerIndex', 'explanation','cognitiveLevel', 'subtopic', 'gist', 'altStems', 'extraDistractors', 'keyTerms', 'style', 'whyWrong', 'why', ...(src.quota ? ['topic'] : []), ...(src.mode === 'recent' ? ['sourcePage'] : [])],
   };
   const { text, finishReason } = await callGemini({
-    systemInstruction: { parts: [{ text: SYSTEM }] },
+    systemInstruction: { parts: [{ text: sysPrompt() }] },
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     generationConfig: {
       responseMimeType: 'application/json',
@@ -912,7 +1091,8 @@ function fillBank(pool, { quickFirst = false, minTarget = 0 } = {}) {
         const n = quick ? FIRST_BATCH : Math.min(BATCH, Math.max(FIRST_BATCH, target - s.bank.length));
         quick = false;
         // Avoid repeats of both answered questions and ones already waiting in the bank.
-        const src = { ...s.src, history: [...(s.src.history || []), ...s.bank, ...reservedFor(pool.key)] };
+        const misconceptions = await missesFor(await pool.scope()).catch(() => []);
+        const src = { ...s.src, misconceptions, history: [...(s.src.history || []), ...s.bank, ...reservedFor(pool.key)] };
         const qs = await generateQuiz(withQuota(src, n, [...s.bank, ...(s.src.history || []).slice(-40)]), n, msg => w.notify(msg));
         const saved = await pool.update(r => pool.accept(r) ? (r.bank = [...(r.bank || []), ...qs], r) : null);
         await libAdd(await pool.libMeta(), qs).catch(() => {});
@@ -980,7 +1160,8 @@ function watchBank(pool) {
 // Offline (or when Google is busy) quizzes are built from it, remixing the stem, the distractors and the order,
 // favouring questions you've got wrong, haven't seen yet, or haven't seen for a while.
 const savedQ = q => ({ stem: q.stem, options: q.options, answerIndex: q.answerIndex,
-explanation: q.explanation, cognitiveLevel: q.cognitiveLevel, subtopic: q.subtopic, topic: q.topic, gist: q.gist });
+  explanation: q.explanation, cognitiveLevel: q.cognitiveLevel, subtopic: q.subtopic, topic: q.topic, gist: q.gist, sourcePage: q.sourcePage || 0,
+  keyTerms: q.keyTerms || [], style: q.style || '', notes: q.notes || {}, why: q.why || null, ...(q.figure ? { figure: q.figure } : {}) });
 const baseQ = q => ({ ...savedQ(q), altStems: q.altStems || [], extraDistractors: q.extraDistractors || [] });
 const libTarget = () => Math.max(0, Math.min(300, settings.libSize ?? DEFAULTS.libSize));
 const pagesOf = str => { try { return str ? parsePages(str, 1e6) : []; } catch { return []; } };
@@ -996,7 +1177,9 @@ async function libAdd(meta, qs) {
       const old = g.result;
       const pages = meta.pages || [];
       const page = q.sourcePage && (!pages.length || pages.includes(q.sourcePage)) ? q.sourcePage : 0;
-      const e = old ? { ...old, q: { ...old.q, ...(q.altStems?.length ? { altStems: q.altStems } : {}), ...(q.extraDistractors?.length ? { extraDistractors: q.extraDistractors } : {}) } }
+      const filled = Object.fromEntries(Object.entries(baseQ(q)).filter(([, v]) =>
+        v != null && v !== '' && !(Array.isArray(v) && !v.length) && !(typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)));
+      const e = old ? { ...old, q: { ...old.q, ...filled, notes: { ...(old.q.notes || {}), ...(q.notes || {}) } } }
         : { id, q: baseQ(q), seen: 0, wrong: 0, lastSeen: 0, added: Date.now() };
       if (meta.chapterId) e.chapterId = e.chapterId || meta.chapterId;
       if (page) e.page = e.page || page;
@@ -1006,9 +1189,55 @@ async function libAdd(meta, qs) {
     g.onerror = () => res();
   })));
 }
-async function libMark(id, correct) {
+// ---------- Spaced repetition (SM-2 style) ----------
+// Right: back in 1 day, then 3, then interval x ease (about 7, 18, 45 days...). Wrong: back tomorrow (never in the same
+// session). A question failed LEECH_AT times becomes a "leech": it is parked until you re-read its page.
+const DAY = 864e5, LEECH_AT = 4;
+const dayStart = t => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+function schedule(e, correct, now = Date.now()) {
+  const sr = Object.assign({ ease: 2.5, ivl: 0, reps: 0, lapses: 0, due: 0 }, e.srs || {});
+  if (correct) {
+    sr.reps++;
+    sr.ivl = sr.reps === 1 ? 1 : sr.reps === 2 ? 3 : Math.round(Math.max(sr.ivl, 1) * sr.ease);
+    sr.ease = Math.min(3, sr.ease + 0.05);
+  } else {
+    sr.lapses++; sr.reps = 0; sr.ivl = 1;
+    sr.ease = Math.max(1.3, sr.ease - 0.2);
+  }
+  sr.ivl = Math.min(sr.ivl, 180);
+  sr.due = dayStart(now) + sr.ivl * DAY + 3 * 36e5; // 3 a.m. on the due day
+  e.srs = sr;
+  if (!correct && sr.lapses >= LEECH_AT) e.leech = true;
+  return e;
+}
+// Questions answered before spaced repetition existed get a sensible first due date.
+const dueAt = e => e.srs ? e.srs.due : !e.seen ? Infinity : (e.lastSeen || 0) + (e.wrong / e.seen >= 0.34 ? 1 : 3) * DAY;
+const isDue = (e, now = Date.now()) => !e.leech && dueAt(e) <= now;
+async function libMark(id, correct, { picked = null, stem = null, srs = true } = {}) {
   if (!id) return;
-  await updateRec('library', id, e => e ? Object.assign(e, { seen: e.seen + 1, wrong: e.wrong + (correct ? 0 : 1), lastSeen: Date.now() }) : null);
+  await updateRec('library', id, e => {
+    if (!e) return null;
+    const now = Date.now();
+    Object.assign(e, { seen: e.seen + 1, wrong: e.wrong + (correct ? 0 : 1), lastSeen: now });
+    if (stem) e.lastStem = stem;
+    if (!correct && picked) e.miss = [...(e.miss || []), { opt: picked, t: now }].slice(-5);
+    if (srs) schedule(e, correct, now);
+    return e;
+  });
+}
+async function clearLeech(id) {
+  await updateRec('library', id, e => {
+    if (!e) return null;
+    e.leech = false;
+    e.srs = Object.assign({ ease: 2.5 }, e.srs || {}, { lapses: LEECH_AT - 2, reps: 0, ivl: 0, due: Date.now() });
+    return e;
+  });
+}
+// Recent wrong picks in a scope, fed to the AI so new questions probe the same confusion from a different angle.
+async function missesFor(scopeFn) {
+  return (await libAll()).filter(e => e.miss?.length && scopeFn(e))
+    .sort((a, b) => b.miss[b.miss.length - 1].t - a.miss[a.miss.length - 1].t).slice(0, 6)
+    .map(e => `${e.q.gist || e.q.subtopic || 'Concept'}: chose "${e.miss[e.miss.length - 1].opt}" instead of "${e.q.options[e.q.answerIndex]}"`);
 }
 // Scopes: which library questions belong to a chapter / a set of pages.
 async function chapterScope(id) {
@@ -1028,23 +1257,40 @@ async function pagesScope(pages) {
   };
 }
 async function libCount(scope) { const f = await scope; return (await libAll()).filter(f).length; }
-// One remixed version of a stored question.
-function variant(e) {
-  const q = e.q, correct = q.options[q.answerIndex];
-  const stem = shuffle([q.stem, ...(q.altStems || [])])[0];
+// One remixed version of a stored question: a different stem from last time (reworded or a new scenario),
+// fresh distractors, and the wrong option you picked before (if any) kept in as a distractor.
+const entryKey = e => e.q.topic || (e.chapterId ? 'ch:' + e.chapterId : e.q.subtopic || '');
+function variant(e, avoidStem = null) {
+  const q = e.q, correct = q.options[q.answerIndex], N = optN();
+  const stems = [q.stem, ...(q.altStems || [])].filter(Boolean);
+  let pick = stems.filter(x => x !== e.lastStem && x !== avoidStem);
+  if (!pick.length) pick = stems;
+  const stem = pick[Math.floor(Math.random() * pick.length)];
   const seenOpt = new Set([norm(correct)]);
-  const wrongs = shuffle([...q.options.filter((_, i) => i !== q.answerIndex), ...(q.extraDistractors || [])])
-    .filter(o => { const k = norm(o); if (!k || seenOpt.has(k)) return false; seenOpt.add(k); return true; }).slice(0, 3);
+  const pastPick = (e.miss || []).map(m => m.opt).filter(Boolean).reverse().slice(0, 1);
+  const wrongs = [...pastPick, ...shuffle([...q.options.filter((_, i) => i !== q.answerIndex), ...(q.extraDistractors || [])])]
+    .filter(o => { const k = norm(o); if (!k || seenOpt.has(k)) return false; seenOpt.add(k); return true; }).slice(0, N - 1);
   const options = shuffle([correct, ...wrongs]);
-  return { ...q, stem, options, answerIndex: options.indexOf(correct), _lib: e.id, offline: true };
+  return { ...q, stem, options, answerIndex: options.indexOf(correct), _lib: e.id, _key: entryKey(e), offline: true };
 }
-async function libPick(scope, n, skip = new Set(), have = []) {
-  const f = await scope, now = Date.now();
-  const items = (await libAll()).filter(e => f(e) && !skip.has(e.id));
-  const score = e => (e.seen ? 0 : 3) + (e.seen ? 4 * e.wrong / e.seen : 0)
-    + Math.min(5, (now - (e.lastSeen || 0)) / 864e5) * 0.6 + Math.random() * 2.5;
+// Fits any question to the exam's number of options (older saved questions may have 4).
+function fitOptions(q) {
+  const N = optN();
+  if (!q || q.options.length === N) return q;
+  const correct = q.options[q.answerIndex];
+  const pool = [...q.options.filter((_, i) => i !== q.answerIndex), ...(q.extraDistractors || [])];
+  const seen = new Set([norm(correct)]);
+  const wrongs = pool.filter(o => { const k = norm(o); if (!k || seen.has(k)) return false; seen.add(k); return true; });
+  if (wrongs.length < N - 1) return q;
+  const options = shuffle([correct, ...wrongs.slice(0, N - 1)]);
+  return { ...q, options, answerIndex: options.indexOf(correct) };
+}
+const libScore = (e, now) => (e.seen ? 0 : 3) + (e.seen ? 4 * e.wrong / e.seen : 0)
+  + Math.min(5, (now - (e.lastSeen || 0)) / DAY) * 0.6 + Math.random() * 2.5;
+// Picks up to n entries in order, skipping any that repeat one already chosen (even paraphrased).
+function buildSet(entries, n, have = []) {
   const chosen = [...have], out = [];
-  for (const [, e] of items.map(e => [score(e), e]).sort((a, b) => b[0] - a[0])) {
+  for (const e of entries) {
     if (out.length >= n) break;
     if (dupOf(e.q, chosen)) continue;
     chosen.push(e.q);
@@ -1052,8 +1298,25 @@ async function libPick(scope, n, skip = new Set(), have = []) {
   }
   return out;
 }
+// Interleaving: reorders so the same topic/chapter never appears twice in a row when it can be avoided.
+function interleave(items, keyOf = q => q._key || q.topic || q.subtopic) {
+  const left = shuffle([...items]), out = [];
+  while (left.length) {
+    const last = out.length ? keyOf(out[out.length - 1]) : null;
+    let i = left.findIndex(x => keyOf(x) !== last);
+    if (i < 0) i = 0;
+    out.push(left.splice(i, 1)[0]);
+  }
+  return out;
+}
+async function libPick(scope, n, skip = new Set(), have = [], bias = null) {
+  const f = await scope, now = Date.now();
+  const items = (await libAll()).filter(e => f(e) && !skip.has(e.id) && !e.leech);
+  const sorted = items.map(e => [(bias ? bias(e) : 0) + libScore(e, now), e]).sort((a, b) => b[0] - a[0]).map(x => x[1]);
+  return buildSet(sorted, n, have);
+}
 async function startOffline(opts) {
-  const set = await libPick(opts.scope(), opts.count);
+  const set = await libPick(opts.scope(), opts.count, new Set(), [], opts.bias?.());
   if (!set.length) { alert('Your offline bank has no questions for this yet. Open the app while online and it will build one in the background.'); return; }
   runQuiz({ ...opts, title: opts.title.replace(/ · Offline mix$/, '') + ' · Offline mix', fixed: set, again: () => startOffline(opts) });
 }
@@ -1066,6 +1329,98 @@ async function libSeed() {
   const t = await getTotd();
   await libAdd({ pages: pagesOf(t.pages) }, [...(t.history || []).filter(h => h.q).map(h => h.q), ...(t.bank || [])]);
   await putMeta({ id: 'libSeeded', v: 1 });
+}
+
+// ---------- Figures (tables / graphs for data items) ----------
+const fmtN = v => Math.abs(v) >= 100 ? String(Math.round(v)) : String(+v.toFixed(2));
+// Round axis ends and steps (0, 25, 50...) so tick labels are clean.
+function nice(a, b) {
+  const raw = (b - a) / 4 || 1, p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].find(x => x * p >= raw - 1e-9) * p;
+  return { lo: Math.floor(a / step + 1e-9) * step, hi: Math.ceil(b / step - 1e-9) * step, step };
+}
+const ticks = (a, b, step) => Array.from({ length: Math.round((b - a) / step) + 1 }, (_, i) => +(a + i * step).toFixed(6));
+const DASH = ['', '6 4', '2 3', '10 3 2 3'], BAR_OP = [0.85, 0.45, 0.25, 0.65];
+function figTable(columns, rows, title) {
+  return `<table aria-label="${esc(title)}"><thead><tr>${columns.map(c => `<th scope="col">${esc(c)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+}
+function renderFigure(f) {
+  if (!f) return '';
+  const cap = `<div class="cap">${esc(f.title || (f.kind === 'table' ? 'Table' : 'Graph'))}</div>`;
+  if (f.kind === 'table') return `<figure class="fig">${cap}${figTable(f.columns, f.rows, f.title)}</figure>`;
+  const W = 360, H = 240, L = 52, R = 12, T = 12, B = 46, pw = W - L - R, ph = H - T - B;
+  const ys = f.series.flatMap(x => x.y);
+  let y0 = Math.min(0, ...ys), y1 = Math.max(...ys);
+  if (y1 === y0) y1 = y0 + 1;
+  const ny = nice(y0, y1); y0 = ny.lo; y1 = ny.hi;
+  const Y = v => T + ph - (v - y0) / (y1 - y0) * ph;
+  let body = '', xt = '', dataRows, dataCols;
+  if (f.kind === 'line') {
+    const xs = f.series.flatMap(x => x.x);
+    let x0 = Math.min(...xs), x1 = Math.max(...xs);
+    if (x1 === x0) x1 = x0 + 1;
+    const nx = nice(x0, x1); x0 = nx.lo; x1 = nx.hi;
+    const X = v => L + (v - x0) / (x1 - x0) * pw;
+    body = f.series.map((sr, i) => `<polyline fill="none" stroke="currentColor" stroke-width="2"${DASH[i % 4] ? ` stroke-dasharray="${DASH[i % 4]}"` : ''}
+      points="${sr.x.map((x, j) => `${X(x).toFixed(1)},${Y(sr.y[j]).toFixed(1)}`).join(' ')}"/>` +
+      sr.x.map((x, j) => `<circle cx="${X(x).toFixed(1)}" cy="${Y(sr.y[j]).toFixed(1)}" r="2.6" fill="currentColor"/>`).join('')).join('');
+    xt = ticks(x0, x1, nx.step).map(v => `<text x="${X(v).toFixed(1)}" y="${T + ph + 15}" text-anchor="middle">${fmtN(v)}</text>`).join('');
+    dataCols = [f.xLabel || 'x', ...f.series.map((x, i) => x.name || `Series ${i + 1}`)];
+    const allX = [...new Set(xs)].sort((a, b) => a - b);
+    dataRows = allX.map(x => [fmtN(x), ...f.series.map(sr => { const j = sr.x.indexOf(x); return j < 0 ? '' : fmtN(sr.y[j]); })]);
+  } else {
+    const nC = f.columns.length, nS = f.series.length, gw = pw / nC, bw = (gw * 0.75) / nS, zero = Y(Math.max(0, y0));
+    body = f.series.map((sr, i) => sr.y.map((v, j) => { const y = Y(v), x = L + j * gw + gw * 0.125 + i * bw;
+      return `<rect x="${x.toFixed(1)}" y="${Math.min(y, zero).toFixed(1)}" width="${Math.max(2, bw - 1).toFixed(1)}" height="${Math.abs(zero - y).toFixed(1)}" fill="currentColor" fill-opacity="${BAR_OP[i % 4]}"/>`; }).join('')).join('');
+    xt = f.columns.map((c, j) => `<text x="${(L + j * gw + gw / 2).toFixed(1)}" y="${T + ph + 15}" text-anchor="middle">${esc(c.length > 11 ? c.slice(0, 10) + '…' : c)}</text>`).join('');
+    dataCols = ['', ...f.series.map((x, i) => x.name || `Series ${i + 1}`)];
+    dataRows = f.columns.map((c, j) => [c, ...f.series.map(sr => fmtN(sr.y[j]))]);
+  }
+  const yt = ticks(y0, y1, ny.step).map(v => `<line x1="${L}" x2="${W - R}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="currentColor" stroke-opacity=".15"/>
+    <text x="${L - 6}" y="${(Y(v) + 4).toFixed(1)}" text-anchor="end">${fmtN(v)}</text>`).join('');
+  const legend = f.series.length > 1 ? `<div class="legend">${f.series.map((sr, i) => `<span>${f.kind === 'line'
+    ? `<svg viewBox="0 0 28 10" aria-hidden="true"><line x1="0" y1="5" x2="28" y2="5" stroke="currentColor" stroke-width="2"${DASH[i % 4] ? ` stroke-dasharray="${DASH[i % 4]}"` : ''}/></svg>`
+    : `<svg viewBox="0 0 28 10" aria-hidden="true"><rect width="28" height="10" fill="currentColor" fill-opacity="${BAR_OP[i % 4]}"/></svg>`} ${esc(sr.name || `Series ${i + 1}`)}</span>`).join('')}</div>` : '';
+  return `<figure class="fig">${cap}
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(f.title)}" font-size="11" fill="currentColor">
+      ${yt}<line x1="${L}" y1="${T}" x2="${L}" y2="${T + ph}" stroke="currentColor"/><line x1="${L}" y1="${T + ph}" x2="${W - R}" y2="${T + ph}" stroke="currentColor"/>
+      ${body}${xt}
+      <text x="${L + pw / 2}" y="${H - 6}" text-anchor="middle" font-weight="600">${esc(f.xLabel)}</text>
+      <text transform="translate(12 ${T + ph / 2}) rotate(-90)" text-anchor="middle" font-weight="600">${esc(f.yLabel)}</text>
+    </svg>${legend}
+    <details><summary>Show data values</summary>${figTable(dataCols, dataRows, f.title)}</details></figure>`;
+}
+
+// ---------- Why each wrong option is wrong ----------
+function notesBlock(q, wrongOpts) {
+  if (!wrongOpts.length) return '';
+  const missing = wrongOpts.some(o => !q.notes?.[norm(o)]);
+  return `<div class="notes"><b>Why the other options are wrong</b><ul>${wrongOpts.map(o =>
+    `<li><i>${esc(o)}</i>: ${q.notes?.[norm(o)] ? esc(q.notes[norm(o)]) : '<span class="muted">…</span>'}</li>`).join('')}</ul>
+    ${missing && (!isOnline() || !settings.apiKey) ? '<div class="muted">Some reasons will be added next time you are online.</div>' : ''}</div>`;
+}
+// Older questions (or remixed extra distractors) may lack a reason: ask the AI once, then keep it.
+async function fetchNotes(q, wrongOpts) {
+  const need = wrongOpts.filter(o => !q.notes?.[norm(o)]);
+  if (!need.length || !isOnline() || !settings.apiKey) return false;
+  const { text } = await callGemini({
+    contents: [{ role: 'user', parts: [{ text: `CSCS exam practice item.
+Question: ${q.stem}
+Correct answer: ${q.options[q.answerIndex]}
+Explanation: ${q.explanation}
+For EACH of these WRONG options, give one specific sentence on why it is wrong for this question. Copy each option text exactly.
+${need.map(o => '- ' + o).join('\n')}` }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.3, maxOutputTokens: 4096,
+      responseSchema: { type: 'OBJECT', properties: { notes: { type: 'ARRAY', items: { type: 'OBJECT',
+        properties: { option: { type: 'STRING' }, reason: { type: 'STRING' } }, required: ['option', 'reason'] } } }, required: ['notes'] } },
+  }, noop);
+  const got = {};
+  for (const n of JSON.parse(text).notes || []) if (n?.option && n?.reason && norm(n.option) !== norm(q.options[q.answerIndex])) got[norm(n.option)] = String(n.reason).trim();
+  if (!Object.keys(got).length) return false;
+  q.notes = { ...(q.notes || {}), ...got };
+  await updateRec('library', q._lib || norm(q.stem), e => e ? (e.q.notes = { ...(e.q.notes || {}), ...got }, e) : null).catch(() => {});
+  return true;
 }
 
 // ---------- Quiz ----------
@@ -1083,7 +1438,17 @@ function chapterOpts(c, count) {
   };
 }
 
-// opts = { title, back, backLabel, count, pool, record(entry) }
+// Missed questions again, as new versions: a different stem and fresh distractors (your wrong pick stays in).
+async function retrySet(missed) {
+  const lib = new Map((await libAll()).map(e => [e.id, e]));
+  return shuffle(missed.map(({ q }) => {
+    const e = lib.get(q._lib || norm(q.stem));
+    if (e) return variant(e, q.stem);
+    const c = q.options[q.answerIndex], o = shuffle([...q.options]);
+    return { ...q, stem: (q.altStems || []).find(x => x !== q.stem) || q.stem, options: o, answerIndex: o.indexOf(c) };
+  }));
+}
+// opts = { title, back, backLabel, count, pool, record(entry), fixed?, isRetry?, noSrs? }
 async function runQuiz(opts) {
   const { title, back, backLabel, count, pool, record, fixed } = opts;
   setBar(title, back);
@@ -1097,7 +1462,7 @@ async function runQuiz(opts) {
   // Fill whatever is still missing from the offline bank (remixed).
   const fromLibrary = async () => {
     if (need <= 0) return 0;
-    const more = await libPick(opts.scope(), need, new Set(qs.map(q => q._lib || norm(q.stem))), qs);
+    const more = await libPick(opts.scope(), need, new Set(qs.map(q => q._lib || norm(q.stem))), qs, opts.bias?.());
     qs.push(...more); need -= more.length; mixed += more.length;
     return more.length;
   };
@@ -1153,16 +1518,17 @@ async function runQuiz(opts) {
   }
 
   let idx = 0, score = 0;
-  const missed = [];
+  const missed = [], rightOnes = [];
   const total = () => qs.length + (pending() ? need : 0);
 
   function renderQ() {
-    const q = qs[idx];
+    const q = qs[idx] = fitOptions(qs[idx]);
     view.innerHTML = `
       <div class="progress"><div style="width:${(idx / total()) * 100}%"></div></div>
       <div class="qmeta">Question ${idx + 1} of ${total()} · ${esc(q.cognitiveLevel || '')} · ${esc(q.subtopic || '')}${q.offline ? ' · 📚 offline mix' : ''}</div>
       <p class="stem">${esc(q.stem)}</p>
-      ${q.options.map((o, i) => `<button type="button" class="opt" data-i="${i}"><b>${'ABCD'[i]}</b><span>${esc(o)}</span></button>`).join('')}
+      ${renderFigure(q.figure)}
+      ${q.options.map((o, i) => `<button type="button" class="opt" data-i="${i}"><b>${LETTERS[i]}</b><span>${esc(o)}</span></button>`).join('')}
       <div id="after"></div>`;
     view.querySelectorAll('.opt').forEach(b => b.addEventListener('click', () => answer(Number(b.dataset.i))));
   }
@@ -1186,19 +1552,22 @@ async function runQuiz(opts) {
       if (bi === q.answerIndex) b.classList.add('correct');
       else if (bi === i) b.classList.add('wrong');
     });
-    if (correct) score++; else missed.push({ q, picked: i });
+    if (correct) { score++; rightOnes.push(q); } else missed.push({ q, picked: i });
     const last = idx + 1 >= qs.length && !pending();
+    const wrongOpts = q.options.filter((_, k) => k !== q.answerIndex);
     $('#after').innerHTML = `
-      <div class="explain"><b>${correct ? 'Correct.' : 'Not quite.'}</b> ${esc(q.explanation)}</div>
+      <div class="explain"><b>${correct ? 'Correct.' : 'Not quite.'}</b> ${esc(q.explanation)}<div id="notes">${notesBlock(q, wrongOpts)}</div></div>
       <button type="button" class="primary" id="next">${last ? 'See score' : 'Next'}</button>`;
     $('#next').addEventListener('click', next);
     $('#next').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    libMark(q._lib || norm(q.stem), correct).catch(() => {});
+    fetchNotes(q, wrongOpts).then(ok => { if (ok && live() && qs[idx] === q && $('#notes')) $('#notes').innerHTML = notesBlock(q, wrongOpts); }).catch(() => {});
+    if (!opts.noSrs) libMark(q._lib || norm(q.stem), correct, { picked: correct ? null : q.options[i], stem: q.stem }).catch(() => {});
     await record({ stem: q.stem, correct, subtopic: q.subtopic, t: Date.now(), q: savedQ(q), offline: !!q.offline });
   }
 
   function renderEnd() {
     const n = idx;
+    const checks = shuffle(rightOnes.filter(q => q.why?.options?.length)).slice(0, 3).map(q => ({ ...q, why: fitOptions(q.why) }));
     const pct = Math.round(score * 100 / n);
     const short = n < count;
     view.innerHTML = `
@@ -1208,18 +1577,37 @@ async function runQuiz(opts) {
       </div>
       ${short && !fixed ? `<div class="card warn">Only ${qWord(n)} of ${count} could be loaded${failure ? `: ${esc(failure.message)}` : '.'}</div>` : ''}
       ${mixed && !fixed ? `<div class="card muted">${qWord(mixed)} came from your offline bank because new ones couldn't be made in time.</div>` : ''}
-      <button type="button" class="primary" id="again">New quiz (${qWord(count)})</button>
+      ${missed.length && !opts.isRetry ? `<button type="button" class="primary" id="retryMissed">🔁 Retry the ${qWord(missed.length)} you missed</button>
+        <div class="muted center">A separate short round with reworded stems and fresh wrong options, so nothing repeats inside this test.</div>` : ''}
+      ${opts.isRetry ? '' : `<button type="button" class="${missed.length ? 'secondary' : 'primary'}" id="again">New quiz (${qWord(count)})</button>`}
       <button type="button" class="secondary" id="done">${esc(backLabel)}</button>
+      ${checks.length ? `<h2>Check your reasoning (unscored)</h2><div class="muted" style="margin:0 4px 8px">For questions you got right: can you say WHY? These are separate from your score.</div>` +
+        checks.map((q, k) => `<div class="card" data-w="${k}"><div class="qmeta">${esc(q.gist || q.subtopic || '')}</div><b>${esc(q.why.stem)}</b>
+          <div style="margin-top:10px">${q.why.options.map((o, i) => `<button type="button" class="opt" data-k="${k}" data-i="${i}"><b>${LETTERS[i]}</b><span>${esc(o)}</span></button>`).join('')}</div>
+          <div class="wfb"></div></div>`).join('') : ''}
       ${missed.length ? `<h2>Review what you missed</h2>` + missed.map(({ q, picked }) => `
         <div class="card">
-          <div class="qmeta">${esc(q.subtopic || '')}</div>
+          <div class="qmeta">${esc(q.subtopic || '')}${q.sourcePage ? ` · p. ${q.sourcePage}` : ''}</div>
           <b>${esc(q.stem)}</b>
+          ${renderFigure(q.figure)}
           <p class="error" style="margin:8px 0 4px">Your answer: ${esc(q.options[picked])}</p>
+          ${q.notes?.[norm(q.options[picked])] ? `<p class="muted" style="margin:0 0 6px">Why not: ${esc(q.notes[norm(q.options[picked])])}</p>` : ''}
           <p style="margin:0 0 8px">Correct: <b>${esc(q.options[q.answerIndex])}</b></p>
           <div class="muted">${esc(q.explanation)}</div>
         </div>`).join('') : ''}`;
-    $('#again').addEventListener('click', () => opts.again ? opts.again() : runQuiz(opts));
+    $('#again')?.addEventListener('click', () => opts.again ? opts.again() : runQuiz(opts));
     $('#done').addEventListener('click', back);
+    $('#retryMissed')?.addEventListener('click', async () => {
+      const set = await retrySet(missed);
+      runQuiz({ ...opts, title: opts.title.replace(/ · Retry missed$/, '') + ' · Retry missed', count: set.length, fixed: set,
+        isRetry: true, noSrs: true, record: async () => {}, again: null });
+    });
+    view.querySelectorAll('[data-w] .opt').forEach(b => b.addEventListener('click', () => {
+      const k = Number(b.dataset.k), w = checks[k].why, i = Number(b.dataset.i), card = view.querySelector(`[data-w="${k}"]`);
+      card.querySelectorAll('.opt').forEach(x => { x.disabled = true; const xi = Number(x.dataset.i);
+        if (xi === w.answerIndex) x.classList.add('correct'); else if (xi === i) x.classList.add('wrong'); });
+      card.querySelector('.wfb').innerHTML = `<div class="explain"><b>${i === w.answerIndex ? 'Yes.' : 'Not quite.'}</b> ${esc(w.explanation)}</div>`;
+    }));
     if (!fixed) fillBank(pool);
   }
 
@@ -1282,6 +1670,13 @@ async function totdView() {
       <label for="gl">Test guideline (optional; auto-filled from your ticks)</label>
       <textarea id="gl" placeholder="Leave blank to test the main concepts on those pages">${esc(t.guideline)}</textarea>
 
+      <label id="modeLbl">Question focus</label>
+      <div role="radiogroup" aria-labelledby="modeLbl">
+        <label class="chk"><input type="radio" name="mode" value="balanced" ${t.mode !== 'recent' ? 'checked' : ''}>
+          <span><b>Exam-balanced</b><small>Even spread across all your pages, weighted by the official CSCS outline (domain weights + recall/application/analysis mix). Best for exam-style review.</small></span></label>
+        <label class="chk"><input type="radio" name="mode" value="recent" ${t.mode === 'recent' ? 'checked' : ''}>
+          <span><b>Recent focus (back-heavy)</b><small>About 60% from the last third of your pages, 25% from the middle, 15% from the earliest. Same exam-style question types. Best for locking in what you just learnt.</small></span></label>
+      </div>
       ${countPicker()}
       <button class="primary" type="submit" id="startBtn">Start test</button>
       <div class="muted center" id="bankInfo" data-key="totd" aria-live="polite"></div>
@@ -1297,14 +1692,15 @@ async function totdView() {
   const status = $('#status');
   const setStatus = (msg, isErr = false) => { status.textContent = msg; status.className = 'status' + (isErr ? ' error' : ''); };
   const pagesInp = $('#pages');
-  const sigOf = (pages, topics, guideline) => JSON.stringify([pages, [...topics].sort(), guideline]);
+  const sigOf = (pages, topics, guideline, mode) => JSON.stringify(mode === 'recent' ? [pages, [...topics].sort(), guideline, 'recent'] : [pages, [...topics].sort(), guideline]);
+  const modeOf = () => view.querySelector('input[name=mode]:checked')?.value === 'recent' ? 'recent' : 'balanced';
   if (t.bankSig) watchBank(totdPool(t.bankSig));
   const bankNote = () => {
     const el = $('#bankInfo');
     if (!t.bankSig || !el) return;
     let pages = pagesInp.value.trim();
     try { pages = fmtPages(parsePages(pages, 1e6)); } catch {}
-    if (sigOf(pages, checkedTopics(), $('#gl').value.trim()) !== t.bankSig)
+    if (sigOf(pages, checkedTopics(), $('#gl').value.trim(), modeOf()) !== t.bankSig)
       el.textContent = 'New selection: the first questions take a few seconds.';
     else watchBank(totdPool(t.bankSig));
   };
@@ -1335,6 +1731,7 @@ async function totdView() {
     title: 'Test of the Day', back: totdView, backLabel: 'Back to Test of the Day', count, pool,
     record: entry => pool.update(r => { r.history = [...(r.history || []), entry].slice(-500); r.lastRun = Date.now(); return r; }),
     scope: () => pagesScope(pagesOf(pagesInp.value)),
+    bias: () => recentBias(pagesOf(pagesInp.value), modeOf()),
   });
   $('#reviewBtn').addEventListener('click', () => startOffline(totdOpts(totdPool(t.bankSig || ''), getCount())));
   const libNote = () => showLib(pagesScope(pagesOf(pagesInp.value)));
@@ -1368,8 +1765,9 @@ async function totdView() {
     t.pages = fmtPages(pages);
     t.topics = checkedTopics();
     t.guideline = $('#gl').value.trim();
+    t.mode = modeOf();
     pagesInp.value = t.pages;
-    const sig = sigOf(t.pages, t.topics, t.guideline);
+    const sig = sigOf(t.pages, t.topics, t.guideline, t.mode);
     const pool = totdPool(sig);
     const totdRun = () => {
       if (start) return runQuiz(totdOpts(pool, count));
@@ -1384,10 +1782,10 @@ async function totdView() {
     // Same pages as last time and questions already saved: skip reading the PDF entirely.
     const cur = await getTotd();
     if (cur.bankSig === sig && cur.src) {
-      await updateRec('meta', 'totd', r => Object.assign(r, { pages: t.pages, topics: t.topics, guideline: t.guideline }));
+      await updateRec('meta', 'totd', r => Object.assign(r, { pages: t.pages, topics: t.topics, guideline: t.guideline, mode: t.mode }));
       return totdRun();
     }
-    await updateRec('meta', 'totd', r => Object.assign(r || { id: 'totd', history: [] }, { pages: t.pages, topics: t.topics, guideline: t.guideline }));
+    await updateRec('meta', 'totd', r => Object.assign(r || { id: 'totd', history: [] }, { pages: t.pages, topics: t.topics, guideline: t.guideline, mode: t.mode }));
 
     btn.disabled = true;
     let text;
@@ -1402,13 +1800,113 @@ async function totdView() {
     const mix = (domains.length ? domains : Object.keys(OUTLINE))
       .map(d => OUTLINE[d].mix).reduce((a, m) => a.map((v, i) => v + m[i]), [0, 0, 0]);
     const src = {
-      header: `TEST OF THE DAY (revision) — textbook pages ${t.pages}\nEXAM DOMAIN(S): ${domains.length ? domains.join(', ') : 'any; identify the relevant CSCS domain from the excerpt'}`,
-      guideline: t.guideline, mix, text,
+      header: `TEST OF THE DAY (revision) — textbook pages ${t.pages}\nEXAM DOMAIN(S): ${domains.length ? domains.join(', ') : 'any; identify the relevant CSCS domain from the excerpt'}\nFOCUS: ${t.mode === 'recent' ? 'recent (back-heavy, latest pages weighted most)' : 'exam-balanced (even spread)'}`,
+      guideline: t.guideline, mix, text, mode: t.mode, pages,
     };
     // New selection: save its text and start a fresh question bank for it.
     await updateRec('meta', 'totd', r => Object.assign(r, { src, bankSig: sig, bank: [] }));
     totdRun();
   }
+}
+
+// ---------- Review & progress ----------
+const TOTAL_ITEMS = Object.keys(OUTLINE).reduce((a, d) => a + domainWeight(d), 0); // 190 scored items
+// Share of the real exam's scored items that one outline topic stands for.
+const topicWeight = k => { const [d, l] = k.split('|'); const o = OUTLINE[d]; if (!o) return 0;
+  return l === '*' ? domainWeight(d) / TOTAL_ITEMS : domainWeight(d) / o.topics.length / TOTAL_ITEMS; };
+function statKey(e, chMap) {
+  const t = e.q.topic;
+  if (t && OUTLINE[t.split('|')[0]]) return t;
+  const d = chMap.get(e.chapterId)?.domain;
+  return d && OUTLINE[d] ? `${d}|*` : null;
+}
+const statName = k => k.endsWith('|*') ? `${k.split('|')[0]} (topic not tagged)` : topicName(k, true);
+function topicStats(lib, chMap) {
+  const m = new Map();
+  for (const e of lib) {
+    const k = statKey(e, chMap);
+    if (!k || !e.seen) continue;
+    const r = m.get(k) || { key: k, seen: 0, wrong: 0 };
+    r.seen += e.seen; r.wrong += e.wrong; m.set(k, r);
+  }
+  return [...m.values()].map(r => {
+    const acc = (r.seen - r.wrong) / r.seen, w = topicWeight(r.key);
+    // Priority = smoothed error rate x how much of the exam this topic is worth.
+    return { ...r, acc, weight: w, pri: ((r.wrong + 1) / (r.seen + 2)) * w, rated: r.seen >= 3 };
+  }).sort((a, b) => (b.rated - a.rated) || (b.pri - a.pri));
+}
+const duePriority = (e, now) => ((now - dueAt(e)) / DAY + 1) * (1 + 20 * (e.q.topic ? topicWeight(e.q.topic) : 0.02)) + (e.srs?.lapses || 0) * 0.5;
+async function logReview(entry) {
+  await updateRec('meta', 'reviewLog', r => { r = r || { id: 'reviewLog', history: [] }; r.history = [...(r.history || []), entry].slice(-500); return r; });
+}
+async function startReview(kind, count, keys = []) {
+  const lib = await libAll(), now = Date.now();
+  const chMap = new Map((await allChapters()).map(c => [c.id, c]));
+  let cands = [];
+  if (kind === 'due') cands = lib.filter(e => isDue(e, now)).sort((a, b) => duePriority(b, now) - duePriority(a, now));
+  else {
+    const pool = kind === 'drill' ? lib.filter(e => !e.leech && keys.includes(statKey(e, chMap))) : lib.filter(e => !e.leech);
+    cands = pool.map(e => [libScore(e, now) + (isDue(e, now) ? 3 : 0), e]).sort((a, b) => b[0] - a[0]).map(x => x[1]);
+  }
+  const set = buildSet(cands, count);
+  if (!set.length) { alert(kind === 'due' ? 'Nothing is due right now.' : 'No saved questions for this yet. They build up as you practise online.'); return; }
+  const titles = { due: 'Due review', mixed: 'Mixed review', drill: 'Weak-topic drill' };
+  runQuiz({ title: titles[kind], back: reviewView, backLabel: 'Back to Review', count: set.length, pool: null,
+    fixed: interleave(set), record: logReview, scope: async () => () => false, again: () => startReview(kind, count, keys) });
+}
+async function reviewView() {
+  setBar('Review & progress', home);
+  const [lib, chs] = await Promise.all([libAll(), allChapters()]);
+  const chMap = new Map(chs.map(c => [c.id, c])), now = Date.now();
+  const due = lib.filter(e => isDue(e, now)), leeches = lib.filter(e => e.leech), active = lib.filter(e => !e.leech);
+  const stats = topicStats(lib, chMap), rated = stats.filter(r => r.rated), weakest = rated.slice(0, 3);
+  const domains = Object.keys(OUTLINE).map(d => {
+    const rs = stats.filter(r => r.key.startsWith(d + '|')), seen = rs.reduce((a, r) => a + r.seen, 0), wrong = rs.reduce((a, r) => a + r.wrong, 0);
+    return { d, seen, acc: seen ? (seen - wrong) / seen : null, share: domainWeight(d) / TOTAL_ITEMS };
+  });
+  const pct = x => `${Math.round(x * 100)}%`;
+  const misses = lib.filter(e => e.miss?.length).sort((a, b) => b.miss[b.miss.length - 1].t - a.miss[a.miss.length - 1].t).slice(0, 12);
+  const where = e => { const c = chMap.get(e.chapterId); return [c ? `Ch ${c.number}: ${c.title}` : '', e.page ? `p. ${e.page}` : e.q.sourcePage ? `p. ${e.q.sourcePage}` : c?.pages ? `pp. ${c.pages[0]}-${c.pages[1]}` : ''].filter(Boolean).join(' · '); };
+  const tomorrow = lib.filter(e => !e.leech && dueAt(e) > now && dueAt(e) <= dayStart(now) + 2 * DAY).length;
+  view.innerHTML = `
+    <div class="card">
+      <b>📌 Due today: ${qWord(due.length)}</b>
+      <div class="muted">Spaced repetition: missed questions come back tomorrow; correct ones after 1 day, 3 days, then longer gaps. ${tomorrow ? `${qWord(tomorrow)} more due tomorrow.` : ''}</div>
+      ${countPicker()}
+      <button type="button" class="primary" id="dueBtn" ${due.length ? '' : 'disabled'}>Start due review</button>
+      <button type="button" class="secondary" id="mixBtn" ${active.length ? '' : 'disabled'}>🔀 Mixed review (all chapters)</button>
+      <div class="muted" style="margin-top:8px">Both mix topics from every chapter so the same topic is never back to back, and no question or answer repeats within a session (paraphrases included). Each question is shown as a new version: a different stem or scenario and fresh wrong options.</div>
+    </div>
+
+    <h2>Weak topics · weighted by exam share</h2>
+    <div class="card">
+      ${rated.length ? `<div class="muted">Ranked by error rate × how many scored exam items the topic is worth. Topics need 3+ answers to be ranked.</div>
+        ${stats.slice(0, 12).map(r => `<div class="trow"><b>${esc(statName(r.key))}</b>
+          <div class="muted">${r.rated ? `${pct(r.acc)} correct` : 'not enough answers yet'} · ${r.seen} answered · ≈${(r.weight * 100).toFixed(1)}% of the exam</div>
+          <div class="bar" role="img" aria-label="${pct(r.acc)} correct"><div style="width:${pct(r.acc)}"></div></div></div>`).join('')}
+        <button type="button" class="primary" id="drillBtn">🎯 Drill my weakest ${weakest.length === 1 ? 'topic' : weakest.length + ' topics'}</button>
+        <div class="muted">${weakest.map(r => esc(statName(r.key))).join(' · ')}</div>`
+      : '<div class="muted">Answer a few quizzes first. Topic accuracy appears once questions have been answered 3+ times per topic. Tick exam outline topics on your chapters for topic-level detail.</div>'}
+      <details class="mix"><summary>By exam domain</summary><ul>${domains.map(x => `<li>${esc(x.d)}: ${x.acc == null ? 'no answers yet' : `${pct(x.acc)} correct (${x.seen} answered)`} · ${pct(x.share)} of scored items</li>`).join('')}</ul></details>
+    </div>
+
+    <h2>Leeches · failed ${LEECH_AT}+ times (${leeches.length})</h2>
+    ${leeches.length ? leeches.map(e => `<div class="card"><b>${esc(e.q.gist || e.q.stem)}</b>
+      <div class="muted">Re-read: ${esc(where(e) || 'the chapter this came from')}</div>
+      <div class="muted">Answer: ${esc(e.q.options[e.q.answerIndex])}</div>
+      <button type="button" class="secondary" data-leech="${esc(e.id)}">I've re-read it: put it back in review</button></div>`).join('')
+      : '<div class="card muted">None. Questions you miss again and again are parked here so you re-read the page instead of drilling the same item.</div>'}
+
+    <h2>Misconception log</h2>
+    ${misses.length ? `<div class="card">${misses.map(e => `<div class="trow"><b>${esc(e.q.gist || e.q.subtopic || e.q.stem)}</b>
+      <div class="muted">You chose "${esc(e.miss[e.miss.length - 1].opt)}" · correct: "${esc(e.q.options[e.q.answerIndex])}"${where(e) ? ` · ${esc(where(e))}` : ''}</div></div>`).join('')}
+      <div class="muted" style="margin-top:8px">New AI questions for these pages use these mix-ups as tempting wrong options on related facts, and remixed versions keep your old wrong pick as an option.</div></div>`
+      : '<div class="card muted">No mistakes logged yet.</div>'}`;
+  const getCount = wireCount();
+  $('#dueBtn').addEventListener('click', () => startReview('due', getCount()));
+  $('#mixBtn').addEventListener('click', () => startReview('mixed', getCount()));
+  $('#drillBtn')?.addEventListener('click', () => startReview('drill', getCount(), weakest.map(r => r.key)));
+  view.querySelectorAll('[data-leech]').forEach(b => b.addEventListener('click', async () => { await clearLeech(b.dataset.leech); reviewView(); }));
 }
 
 // ---------- Settings ----------
@@ -1434,6 +1932,10 @@ function settingsView() {
       <label for="lib">Offline bank size per chapter / page set (0–300)</label>
       <input id="lib" type="number" min="0" max="300" value="${libTarget()}">
       <div class="muted">While you're online, the app keeps building a permanent bank up to this size. Offline, it remixes them (different wording, scenarios and wrong options). 0 stops the extra building.</div>
+      <label for="optn">Answer options per question</label>
+      <select id="optn"><option value="3" ${optN() === 3 ? 'selected' : ''}>3 (current CSCS exam format)</option><option value="4" ${optN() === 4 ? 'selected' : ''}>4</option></select>
+      <div class="muted">Matches the real exam. Saved questions are re-fitted automatically.</div>
+      <label class="chk"><input id="figs" type="checkbox" ${settings.figures ? 'checked' : ''}><span>Data figures (tables and graphs)<small>Only for outline tasks that involve interpreting data (test results, statistics, research, exercise responses), at most 1 in 6 questions.</small></span></label>
       <button class="primary" type="submit">Save</button>
       <button class="secondary" type="button" id="test">Test my key</button>
       <div class="status" id="status"></div>
@@ -1451,6 +1953,8 @@ function settingsView() {
     const lb = parseInt($('#lib').value, 10);
     settings.libSize = Number.isFinite(lb) ? Math.min(300, Math.max(0, lb)) : DEFAULTS.libSize;
     $('#lib').value = settings.libSize;
+    settings.optCount = $('#optn').value === '4' ? 4 : 3;
+    settings.figures = $('#figs').checked;
     saveSettings();
   };
   $('#f').addEventListener('submit', e => { e.preventDefault(); read(); status.className = 'status'; status.textContent = 'Saved.'; });
@@ -1502,7 +2006,8 @@ async function warmUp() {
         const lib = (await libAll()).filter(scope);
         if (lib.length >= libTarget()) break;
         try {
-          const qs = await generateQuiz(withQuota({ ...s.src, history: [...(s.src.history || []),...lib.map(e => e.q)] }, BATCH, lib), BATCH, noop);
+          const misconceptions = await missesFor(scope).catch(() => []);
+          const qs = await generateQuiz(withQuota({ ...s.src, misconceptions, history: [...(s.src.history || []), ...lib.map(e => e.q)] }, BATCH, lib), BATCH, noop);
           await libAdd(await p.libMeta(), qs);
         } catch { failed = true; break; }
       }
