@@ -130,7 +130,7 @@
 <script type="module">
 // ---------- Config ----------
 // App version shown on the home page. Bump by 1 with every update.
-const APP_VERSION = 5;
+const APP_VERSION = 6;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.min.mjs';
 const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.worker.min.mjs';
 
@@ -277,7 +277,8 @@ function recentBias(pages, mode, split) {
   if (mode !== 'recent' && !split) return null;
   const bands = pageBands(pages, split);
   if (bands.length < 2) return null;
-  return e => { const i = bandOf(bands, e.page); return i < 0 ? 0 : bands[i].w * 8; };
+  // Used as a quota (e.g. 60/25/15), not a score boost, so the latest pages lead without crowding out the rest.
+  return { band: e => bandOf(bands, e.page || e.q?.sourcePage), w: bands.map(b => b.w) };
 }
 // Excerpt sent to the AI. Recent mode gives the latest pages most of the space; page markers are kept intact.
 function excerptFor(src, maxChars = 40000) {
@@ -329,7 +330,7 @@ function wirePicker() {
 }
 const checkedTopics = () => [...view.querySelectorAll('input[name=topic]:checked')].map(i => i.value);
 
-const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '', count: 22, bankSize: 30, libSize: 80, optCount: 3, figures: true };
+const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '',count: 22, bankSize: 30, libSize: 80, optCount: 3, figures: true, verify: true };
 const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('cscs-settings') || '{}'));
 const saveSettings = () => localStorage.setItem('cscs-settings', JSON.stringify(settings));
 // Answer options per question. The current CSCS exam uses 3; switch to 4 in Settings if your official materials differ.
@@ -484,7 +485,8 @@ async function chapterView(id) {
       <div class="muted">${stats(c)} · ${words.toLocaleString()} words of chapter text</div>
     </div>
     <div class="card"><b>📌 Bolded key terms</b><div class="muted" style="margin-top:6px">${keyTermInfo(c)}</div>
-        ${c.boldScan ? '' : `<button type="button" class="secondary" id="scanBtn">🔎 Scan this chapter's PDF pages for bolded terms</button>`}
+        ${c.boldScan && c.pageMarks ? '' : `<button type="button" class="secondary" id="scanBtn">🔎 Rescan this chapter's PDF pages (bold terms + page numbers)</button>
+          <div class="muted">Page numbers let the offline bank spread questions over every page of the chapter.</div>`}
         <div class="status" id="scanStatus" aria-live="polite"></div></div>
     <div class="card"><b>Test guideline</b><div class="muted" style="white-space:pre-wrap;margin-top:6px">${esc(c.guideline || '(none added)')}</div></div>
     <div class="card">${countPicker()}
@@ -492,13 +494,30 @@ async function chapterView(id) {
       <div class="muted center" id="bankInfo" data-key="ch:${c.id}" aria-live="polite" style="margin-top:8px"></div>
       <button type="button" class="secondary" id="reviewBtn">📚 Offline mix</button>
       <div class="muted center" id="libInfo" aria-live="polite"></div></div>
-    <button type="button" class="secondary" id="editBtn">Edit guideline / title</button>
+      ${libToolsCard('ch:' + c.id, true)}
+      <button type="button" class="secondary" id="editBtn">Edit guideline / title</button>
     <button type="button" class="secondary" id="resetBtn">Reset question history</button>
     <button type="button" class="danger" id="delBtn">Delete chapter</button>`;
   const getCount = wireCount(n => { $('#startBtn').textContent = `Start quiz (${qWord(n)})`; });
   $('#startBtn').addEventListener('click', () => quizView(c.id, getCount()));
   $('#reviewBtn').addEventListener('click', () => startOffline(chapterOpts(c, getCount())));
   showLib(chapterScope(c.id));
+  wireLibTools({ key: 'ch:' + c.id, scope: () => chapterScope(c.id), pages: () => rangeOf(c.pages), pool: chapterPool(c.id),
+    after: () => showLib(chapterScope(c.id)),
+    rebuild: async (say, stopped) => {
+      const cur = await getChapter(c.id);
+      if (!cur.pageMarks && Array.isArray(cur.pages)) { // older chapters: add page numbers first so coverage can be tracked
+        const doc = await ensurePdf(say).catch(() => null);
+        if (doc && cur.pages[1] <= doc.numPages) {
+          const text = await extractText(doc, cur.pages[0], cur.pages[1], (i, n) => say(`Adding page numbers: page ${i} of ${n}…`));
+          await updateRec('chapters', c.id, r => r ? Object.assign(r, { text, boldScan: 1, pageMarks: 1 }) : null);
+        } else say('Tip: pick your textbook PDF (Add chapter screen) so questions can be spread page by page.');
+      }
+      const pool = chapterPool(c.id);
+      await clearScope(() => chapterScope(c.id), pool);
+      await growLib(pool, libTarget() || 40, say, stopped);
+      fillBank(pool);
+    } });
   watchBank(chapterPool(c.id));
     $('#editBtn').addEventListener('click', () => editChapterView(c));
     $('#scanBtn')?.addEventListener('click', async () => {
@@ -510,7 +529,7 @@ async function chapterView(id) {
         if (!doc) { $('#scanBtn').disabled = false; return say('Pick your textbook PDF (in Add chapter or Test of the Day) first, then try again.', true); }
         if (c.pages[1] > doc.numPages) { $('#scanBtn').disabled = false; return say("This chapter's pages aren't in the saved PDF.", true); }
         const text = await extractText(doc, c.pages[0], c.pages[1], (i, n) => say(`Reading page ${i} of ${n}…`));
-        await updateRec('chapters', c.id, r => r ? Object.assign(r, { text, boldScan: 1 }) : null);
+        await updateRec('chapters', c.id, r => r ? Object.assign(r, { text, boldScan: 1, pageMarks: 1 }) : null);
         chapterView(c.id);
       } catch (err) { $('#scanBtn').disabled = false; say('Scan failed: ' + err.message, true); }
     });
@@ -636,7 +655,7 @@ async function pageText(doc, i) {
 async function extractText(doc, first, last, onProgress) {
   const out = [];
   for (let i = first; i <= last; i++) {
-    out.push(await pageText(doc, i));
+    out.push(`[Page ${i}]\n` + await pageText(doc, i));
     onProgress?.(i - first + 1, last - first + 1);
   }
   return out.join('\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
@@ -757,7 +776,7 @@ async function addChapterView() {
         id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random(),
         number: Math.max(1, parseInt($('#num').value, 10) || 1),
         title, domain: $('#dom').value, guideline: $('#gl').value.trim(), topics: checkedTopics(),
-        text, boldScan: 1, pages: [p1, p2], history: [], created: Date.now(),
+          text, boldScan: 1, pageMarks: 1, pages: [p1, p2], history: [], created: Date.now(),
       };
       await putChapter(chapter);
       chapterView(chapter.id);
@@ -1011,7 +1030,8 @@ async function generateQuiz(src, n, notify) {
   const N = optN();
   const avoid = (src.history || []).map(asQ).filter(x => x?.stem);
   const ansOf = x => Array.isArray(x.options) && Number.isInteger(x.answerIndex) ? x.options[x.answerIndex] : '';
-  const excerpt = excerptFor(src);
+  const excerpt = src.excerptOverride || excerptFor(src);
+  const marked = /\[Page \d+\]/.test(excerpt);
   // Bolded terms in this excerpt. Terms not yet asked about (in history or the saved bank) are listed first, so
   // every bolded term gets practised over time instead of the same favourites.
   const terms = boldTerms(excerpt);
@@ -1040,7 +1060,8 @@ ${Object.entries(src.quota).map(([k, c]) => { const [d, l] = k.split('|'); const
 ${src.pageQuota ? `PAGE FOCUS (${src.split ? "the student studied TODAY'S pages today and is also reviewing everything studied earlier; spread each group's questions evenly across that group's pages" : 'back-heavy revision: the student has just learnt the LATEST pages, so weight them most'}). Follow this split exactly and set "sourcePage" on every question:
 ${src.pageQuota.map(x => `- ${x.label}: ${qWord(x.n)}`).join('\n')}` : ''}
 ${isPaged(src) ? 'Cover the guideline items that appear on those pages; the page split above takes priority.' : 'Spread questions across ALL listed guideline items.'}
-${src.pages?.length && !isPaged(src) ? 'PAGE SPREAD: spread questions evenly across the whole page range, from the first page to the last; do not cluster on any one section.' : ''}
+${src.pages?.length && !isPaged(src) && !src.coverPages ? 'PAGE SPREAD: spread questions evenly across the whole page range, from the first page to the last; do not cluster on any one section.' : ''}
+${src.coverPages?.length ? `COVERAGE (the student's saved bank is thin on these pages): the excerpt contains only pages ${fmtPages(src.coverPages)}. Spread the questions across ALL of them, no more than ${Math.max(1, Math.ceil(n / src.coverPages.length))} per page, and test facts that are NOT in the do-not-repeat list below. Set "sourcePage" on every question.` : ''}
 ${src.misconceptions?.length ? `STUDENT MISCONCEPTIONS (from past wrong answers). Where it fits the quota and the excerpt, write NEW questions on related but DIFFERENT facts in which the mistaken idea is the most tempting distractor. Never re-ask the original questions:
 ${src.misconceptions.map(m => '- ' + m).join('\n')}` : ''}
 ${termBlock}
@@ -1093,7 +1114,7 @@ ${excerpt}`;
       }, required: ['kind', 'title'] } } : {}),
       ...(src.quota ? { topic: { type: 'STRING', enum: Object.keys(src.quota) } } : {}),
     },
-    required: ['stem', 'options', 'answerIndex', 'explanation','cognitiveLevel', 'subtopic', 'gist', 'altStems', 'extraDistractors', 'keyTerms', 'style', 'whyWrong', 'why', ...(src.quota ? ['topic'] : []), ...(isPaged(src) ? ['sourcePage'] : []), ...(terms.length ? ['boldTerm'] : [])],
+    required: ['stem', 'options', 'answerIndex', 'explanation','cognitiveLevel', 'subtopic', 'gist', 'altStems', 'extraDistractors', 'keyTerms', 'style', 'whyWrong', 'why', ...(src.quota ? ['topic'] : []),...(isPaged(src) || marked ? ['sourcePage'] : []), ...(terms.length ? ['boldTerm'] : [])],
   };
   const { text, finishReason } = await callGemini({
     systemInstruction: { parts: [{ text: sysPrompt() }] },
@@ -1114,7 +1135,9 @@ ${excerpt}`;
   }
   const qs = cleanQuestions(parsed.questions || [], avoid);
   if (!qs.length) throw new Error('No usable questions came back. Try again.');
-  return qs.slice(0, n);
+  const out = qs.slice(0, n);
+  out.excerpt = excerpt;
+  return out;
 }
 
 // ---------- Question bank ----------
@@ -1126,9 +1149,11 @@ const noop = () => {};
 
 // A pool = one place questions come from (a chapter, or Test of the Day).
 // { key, source(): {src, bank} | null, update(fn), accept(rec) }
+const rangeOf = pr => Array.isArray(pr) && pr[1] >= pr[0] ? Array.from({ length: pr[1] - pr[0] + 1 }, (_, i) => pr[0] + i) : [];
 function chapterSource(c) {
   return { header: `CHAPTER ${c.number}: ${c.title}\nEXAM DOMAIN: ${c.domain}`,
-    guideline: c.guideline, topics: c.topics || [], mix: OUTLINE[c.domain]?.mix, text: c.text, history: c.history };
+    guideline: c.guideline, topics: c.topics || [], mix: OUTLINE[c.domain]?.mix, text: c.text, history: c.history,
+    ...(c.pageMarks ? { pages: rangeOf(c.pages) } : {}) };
 }
 function chapterPool(id) {
   return {
@@ -1136,7 +1161,7 @@ function chapterPool(id) {
     async source() { const c = await getChapter(id); return c ? { src: chapterSource(c), bank: c.bank || [] } : null; },
     update: fn => updateRec('chapters', id, r => r ? fn(r) : null),
     accept: () => true,
-    libMeta: async () => ({ chapterId: id }),
+      libMeta: async () => ({ chapterId: id, pages: rangeOf((await getChapter(id))?.pages) }),
     scope: () => chapterScope(id),
   };
 }
@@ -1203,7 +1228,8 @@ function fillBank(pool, { quickFirst = false, minTarget = 0 } = {}) {
         // Avoid repeats of both answered questions and ones already waiting in the bank.
         const misconceptions = await missesFor(await pool.scope()).catch(() => []);
         const src = { ...s.src, misconceptions, history: [...(s.src.history || []), ...s.bank, ...reservedFor(pool.key)] };
-        const qs = await generateQuiz(withQuota(src, n, [...s.bank, ...(s.src.history || []).slice(-40)]), n, msg => w.notify(msg));
+        const qs = await checkNew(await generateQuiz(withQuota(src, n, [...s.bank, ...(s.src.history || []).slice(-40)]), n, msg => w.notify(msg)), msg => w.notify(msg));
+        if (!qs.length) continue;
         const saved = await pool.update(r => pool.accept(r) ? (r.bank = [...(r.bank || []), ...qs], r) : null);
         await libAdd(await pool.libMeta(), qs).catch(() => {});
         if (!saved) break; // pages/guideline changed meanwhile
@@ -1271,7 +1297,7 @@ function watchBank(pool) {
 // favouring questions you've got wrong, haven't seen yet, or haven't seen for a while.
 const savedQ = q => ({ stem: q.stem, options: q.options, answerIndex: q.answerIndex,
   explanation: q.explanation, cognitiveLevel: q.cognitiveLevel, subtopic: q.subtopic, topic: q.topic, gist: q.gist, sourcePage: q.sourcePage || 0,
-  keyTerms: q.keyTerms || [], boldTerm: q.boldTerm || '', style: q.style || '', notes: q.notes || {}, why: q.why || null, ...(q.figure ? { figure: q.figure } : {}) });
+keyTerms: q.keyTerms || [], boldTerm: q.boldTerm || '', style: q.style || '', notes: q.notes || {}, why: q.why || null, vfy: q.vfy || 0, ...(q.figure ? { figure: q.figure } : {}) });
 const baseQ = q => ({ ...savedQ(q), altStems: q.altStems || [], extraDistractors: q.extraDistractors || [] });
 const libTarget = () => Math.max(0, Math.min(300, settings.libSize ?? DEFAULTS.libSize));
 const pagesOf = str => { try { return str ? parsePages(str, 1e6) : []; } catch { return []; } };
@@ -1291,6 +1317,9 @@ async function libAdd(meta, qs) {
         v != null && v !== '' && !(Array.isArray(v) && !v.length) && !(typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)));
       const e = old ? { ...old, q: { ...old.q, ...filled, notes: { ...(old.q.notes || {}), ...(q.notes || {}) } } }
         : { id, q: baseQ(q), seen: 0, wrong: 0, lastSeen: 0, added: Date.now() };
+      if (old) { e.q.vfy = q.vfy || 0; if (q.why) e.q.why = q.why; } // new content = needs its own check
+      const ok = e.q.options?.[e.q.answerIndex];
+      if (ok && e.q.notes) delete e.q.notes[norm(ok)];
       if (meta.chapterId) e.chapterId = e.chapterId || meta.chapterId;
       if (page) e.page = e.page || page;
       if (pages.length && !e.page && !e.pages) e.pages = [pages[0], pages[pages.length - 1]];
@@ -1372,13 +1401,17 @@ async function libCount(scope) { const f = await scope; return (await libAll()).
 const entryKey = e => e.q.topic || (e.chapterId ? 'ch:' + e.chapterId : e.q.subtopic || '');
 function variant(e, avoidStem = null) {
   const q = e.q, correct = q.options[q.answerIndex], N = optN();
-  const stems = [q.stem, ...(q.altStems || [])].filter(Boolean);
+  // Alternative stems and extra wrong options are only used once the item has passed a cross-check:
+  // an unchecked recast scenario can quietly make a different option correct.
+  const trusted = (q.vfy || 0) >= VERIFY_V;
+  const stems = [q.stem, ...(trusted ? q.altStems || [] : [])].filter(Boolean);
   let pick = stems.filter(x => x !== e.lastStem && x !== avoidStem);
   if (!pick.length) pick = stems;
   const stem = pick[Math.floor(Math.random() * pick.length)];
   const seenOpt = new Set([norm(correct)]);
-  const pastPick = (e.miss || []).map(m => m.opt).filter(Boolean).reverse().slice(0, 1);
-  const wrongs = [...pastPick, ...shuffle([...q.options.filter((_, i) => i !== q.answerIndex), ...(q.extraDistractors || [])])]
+  const allowed = new Set([...q.options, ...(trusted ? q.extraDistractors || [] : [])].map(norm));
+  const pastPick = (e.miss || []).map(m => m.opt).filter(o => o && allowed.has(norm(o))).reverse().slice(0, 1);
+  const wrongs = [...pastPick, ...shuffle([...q.options.filter((_, i) => i !== q.answerIndex), ...(trusted ? q.extraDistractors || [] : [])])]
     .filter(o => { const k = norm(o); if (!k || seenOpt.has(k)) return false; seenOpt.add(k); return true; }).slice(0, N - 1);
   const options = shuffle([correct, ...wrongs]);
   return { ...q, stem, options, answerIndex: options.indexOf(correct), _lib: e.id, _key: entryKey(e), offline: true };
@@ -1419,11 +1452,27 @@ function interleave(items, keyOf = q => q._key || q.topic || q.subtopic) {
   }
   return out;
 }
+// Spread: takes the best-scoring question from each page (or topic) in turn, so one page can't dominate a set.
+const spreadKey = e => (e.page || e.q.sourcePage) ? 'p' + (e.page || e.q.sourcePage) : 't:' + (e.q.topic || e.q.subtopic || e.chapterId || '');
+function spreadOrder(sorted) {
+  const groups = new Map();
+  for (const e of sorted) { const k = spreadKey(e); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(e); }
+  const lists = [...groups.values()], out = [];
+  for (let r = 0; out.length < sorted.length; r++) for (const l of lists) if (l[r]) out.push(l[r]);
+  return out;
+}
 async function libPick(scope, n, skip = new Set(), have = [], bias = null) {
   const f = await scope, now = Date.now();
   const items = (await libAll()).filter(e => f(e) && !skip.has(e.id) && !e.leech);
-  const sorted = items.map(e => [(bias ? bias(e) : 0) + libScore(e, now), e]).sort((a, b) => b[0] - a[0]).map(x => x[1]);
-  return buildSet(sorted, n, have);
+  const sorted = items.map(e => [libScore(e, now), e]).sort((a, b) => b[0] - a[0]).map(x => x[1]);
+  if (!bias?.w) return buildSet(spreadOrder(sorted), n, have);
+  const byBand = bias.w.map(() => []);
+  sorted.forEach(e => { const i = bias.band(e); if (i >= 0) byBand[i].push(e); });
+  const quota = allocShares(bias.w.map((w, i) => [String(i), w]).filter(([i]) => byBand[i].length), n) || {};
+  const out = [], chosen = [...have];
+  for (const [i, k] of Object.entries(quota)) { const got = buildSet(spreadOrder(byBand[i]), k, chosen); chosen.push(...got); out.push(...got); }
+  if (out.length < n) { const used = new Set(out.map(q => q._lib)); out.push(...buildSet(spreadOrder(sorted.filter(e => !used.has(e.id))), n - out.length, chosen)); }
+  return shuffle(out);
 }
 async function startOffline(opts) {
   const set = await libPick(opts.scope(), opts.count, new Set(), [], opts.bias?.());
@@ -1533,6 +1582,312 @@ ${need.map(o => '- ' + o).join('\n')}` }] }],
   return true;
 }
 
+
+// ---------- Cross-checking (answer verification) ----------
+// A second, low-temperature AI pass re-reads the source pages and confirms that the keyed answer is the single best
+// answer, that every alternative stem keeps the same answer, and that every spare wrong option really is wrong.
+// Verdicts: ok (keep), fix (a different listed option is right: re-key it), drop (ambiguous or unsupported: delete).
+const VERIFY_V = 1;
+const REVIEW_SYS = `You are a strict reviewer of NSCA CSCS exam practice items. Judge every item against the textbook
+excerpt first; where the excerpt is silent, use the established content of the NSCA's Essentials of Strength Training
+and Conditioning. Be conservative: an item passes only if the keyed answer is clearly the single best answer and the
+fact it tests is correct.`;
+async function reviewItems(qs, text, notify = noop) {
+  const items = qs.map((q, k) => `#${k + 1}
+Stem: ${q.stem}
+${q.figure ? `Figure data: ${JSON.stringify(q.figure)}\n` : ''}Options:
+${q.options.map(o => '- ' + o).join('\n')}
+Keyed answer: ${q.options[q.answerIndex]}
+Explanation: ${q.explanation || ''}
+Alternative stems:
+${(q.altStems || []).map((a, i) => `${i + 1}) ${a}`).join('\n') || '(none)'}
+Extra distractors:
+${(q.extraDistractors || []).map(o => '- ' + o).join('\n') || '(none)'}`).join('\n\n');
+  const prompt = `Review each numbered item.
+1. Decide which listed option is the single best answer to the MAIN stem.
+   - It is the keyed answer and the fact is correct: verdict "ok".
+   - A DIFFERENT listed option is clearly the single best answer: verdict "fix", copy that option's text exactly into
+     "correctOption" and write a corrected "explanation".
+   - Two options are equally defensible, no option is correct, the stem is ambiguous, or the tested fact is wrong or not
+     supported: verdict "drop".
+2. "badAltStems": the numbers of any alternative stems for which the (corrected) answer would NOT be the single best
+   answer, or which are ambiguous.
+3. "badDistractors": the exact text of any wrong option or extra distractor that could also be argued correct for the
+   main stem or any kept alternative stem.
+4. "reason": one short sentence for the student.
+Return one review per item, with "n" = the item number.
+
+ITEMS:
+${items}
+
+TEXTBOOK EXCERPT:
+${text || '(no excerpt available: rely on the NSCA Essentials textbook content)'}`;
+  const { text: out } = await callGemini({
+    systemInstruction: { parts: [{ text: REVIEW_SYS }] },
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.1, maxOutputTokens: 16384,
+      responseSchema: { type: 'OBJECT', properties: { reviews: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
+        n: { type: 'INTEGER' }, verdict: { type: 'STRING', enum: ['ok', 'fix', 'drop'] }, correctOption: { type: 'STRING' },
+        explanation: { type: 'STRING' }, badAltStems: { type: 'ARRAY', items: { type: 'INTEGER' } },
+        badDistractors: { type: 'ARRAY', items: { type: 'STRING' } }, reason: { type: 'STRING' } },
+        required: ['n', 'verdict', 'reason'] } } }, required: ['reviews'] } },
+  }, notify);
+  const res = new Array(qs.length);
+  for (const r of JSON.parse(out).reviews || []) { const k = Number(r?.n) - 1; if (k >= 0 && k < qs.length && !res[k]) res[k] = r; }
+  return res;
+}
+// Returns the corrected question, or null if it should be deleted. No verdict = unchanged (still unchecked).
+function applyVerdict(q, v) {
+  if (!v) return q;
+  if (v.verdict === 'drop') return null;
+  let ai = q.answerIndex, fixed = false, explanation = q.explanation;
+  if (v.verdict === 'fix') {
+    const i = q.options.findIndex(o => norm(o) === norm(v.correctOption || ''));
+    if (i < 0) return null; // "right answer" isn't one of the options: not safe to keep
+    if (i !== ai) { ai = i; fixed = true; }
+    if (String(v.explanation || '').trim()) explanation = String(v.explanation).trim();
+  }
+  const bad = new Set(strList(v.badDistractors).map(norm));
+  const badAlt = new Set((Array.isArray(v.badAltStems) ? v.badAltStems : []).map(Number));
+  const extra = (q.extraDistractors || []).filter(x => !bad.has(norm(x)));
+  const options = [...q.options];
+  for (let k = 0; k < options.length; k++) {
+    if (k === ai || !bad.has(norm(options[k]))) continue;
+    if (!extra.length) return null; // a second defensible answer and nothing safe to swap in
+    options[k] = extra.shift();
+  }
+  const notes = fixed ? {} : { ...(q.notes || {}) };
+  delete notes[norm(options[ai])];
+  return { ...q, options, answerIndex: ai, explanation, notes, why: fixed ? null : q.why,
+    altStems: (q.altStems || []).filter((_, k) => !badAlt.has(k + 1)), extraDistractors: extra, vfy: VERIFY_V, ...(fixed ? { _fixed: true } : {}) };
+}
+// New AI questions are checked before they are saved. If the check can't run (busy, offline) they are kept unchecked.
+async function checkNew(qs, notify = noop) {
+  if (!settings.verify || !qs?.length) return qs;
+  try {
+    const v = await reviewItems(qs, qs.excerpt || '', notify);
+    const out = [];
+    qs.forEach((q, k) => { const nq = applyVerdict(q, v[k]); if (nq) { delete nq._fixed; out.push(nq); } });
+    out.excerpt = qs.excerpt;
+    return out;
+  } catch { return qs; }
+}
+// Source text for checking saved questions: their pages (+/- 1) from the PDF, else the chapter / Test of the Day text.
+async function sourceFor(entries) {
+  const pages = new Set(), parts = [];
+  for (const e of entries) { const pg = e.page || e.q?.sourcePage; if (pg) [pg - 1, pg, pg + 1].forEach(x => x > 0 && pages.add(x)); }
+  let doc = null;
+  try { doc = await ensurePdf(); } catch {}
+  if (doc && pages.size) parts.push(await textForPages(doc, [...pages].filter(x => x <= doc.numPages).sort((a, b) => a - b)));
+  const unpaged = entries.filter(e => !doc || !(e.page || e.q?.sourcePage));
+  for (const id of new Set(unpaged.map(e => e.chapterId).filter(Boolean))) {
+    const c = await getChapter(id);
+    if (c?.text) parts.push(`CHAPTER ${c.number}: ${c.title}\n${c.text}`);
+  }
+  if (unpaged.some(e => !e.chapterId)) { const t = await getTotd(); if (t.src?.text) parts.push(t.src.text); }
+  return parts.join('\n…\n').slice(0, 150000);
+}
+async function libDelete(ids) {
+  if (!ids.size) return;
+  const s = await store('library', 'readwrite');
+  await Promise.all([...ids].map(id => req(s.delete(id)).catch(() => {})));
+}
+// Removes questions from the "ready to start" banks too, so a wrong copy can't come back from there.
+async function purgeFromBanks(ids) {
+  if (!ids.size) return;
+  const gone = q => ids.has(q._lib || norm(q.stem));
+  for (const c of await allChapters()) if ((c.bank || []).some(gone))
+    await updateRec('chapters', c.id, r => r ? (r.bank = (r.bank || []).filter(q => !gone(q)), r) : null);
+  await updateRec('meta', 'totd', r => r && (r.bank || []).some(gone) ? (r.bank = r.bank.filter(q => !gone(q)), r) : null);
+}
+// Retries through busy servers / free-tier limits (waits a minute). Returns null if stopped or it keeps failing.
+async function withPatience(fn, say, stopped) {
+  for (let tries = 0; tries < 4; tries++) {
+    if (stopped()) return null;
+    try { return await fn(); }
+    catch (err) {
+      if (!/limit|busy|overloaded|too long|unavailable|malformed|cut off/i.test(err.message)) throw err;
+      for (let t = 60; t > 0; t--) { if (stopped()) return null; say(`${err.message.split('(')[0].trim()} Waiting ${t}s…`); await sleep(1000); }
+    }
+  }
+  say('Google kept refusing. Stopped for now; tap again later to continue where you left off.', true);
+  return null;
+}
+async function crossCheck(scopeFn, all, say, stopped) {
+  const f = await scopeFn();
+  const list = (await libAll()).filter(e => f(e) && (all || (e.q.vfy || 0) < VERIFY_V))
+    .sort((a, b) => String(a.chapterId || '').localeCompare(String(b.chapterId || '')) || ((a.page || a.q.sourcePage || 0) - (b.page || b.q.sourcePage || 0)));
+  const tally = { total: list.length, ok: 0, fixed: 0, dropped: 0 }, SIZE = 6;
+  for (let i = 0; i < list.length; i += SIZE) {
+    if (stopped()) break;
+    const chunk = list.slice(i, i + SIZE);
+    say(`Checking ${i + 1}–${Math.min(i + SIZE, list.length)} of ${list.length}… (${tally.fixed} fixed, ${tally.dropped} removed so far)`);
+    const text = await sourceFor(chunk);
+    const verdicts = await withPatience(() => reviewItems(chunk.map(e => e.q), text, say), say, stopped);
+    if (!verdicts) break;
+    const drop = new Set(), changed = new Set();
+    for (let k = 0; k < chunk.length; k++) {
+      if (!verdicts[k]) continue;
+      const e = chunk[k], nq = applyVerdict(e.q, verdicts[k]);
+      if (!nq) { drop.add(e.id); tally.dropped++; continue; }
+      const fixed = !!nq._fixed; delete nq._fixed;
+      fixed ? tally.fixed++ : tally.ok++;
+      if (fixed) changed.add(e.id);
+      await updateRec('library', e.id, r => {
+        if (!r) return null;
+        r.q = nq;
+        if (fixed) { Object.assign(r, { seen: 0, wrong: 0, lastSeen: 0, miss: [], leech: false }); delete r.srs; } // old stats were scored against a wrong key
+        return r;
+      });
+    }
+    await libDelete(drop);
+    await purgeFromBanks(new Set([...drop, ...changed]));
+    await sleep(2500);
+  }
+  return tally;
+}
+// Coverage: builds the AI excerpt from the pages that have the FEWEST saved questions, so the bank widens over time.
+function coverageExcerpt(text, lib, maxChars = 24000) {
+  const parts = String(text || '').split(/\[Page (\d+)\]/), pages = [];
+  for (let i = 1; i < parts.length; i += 2) {
+    const body = parts[i + 1] || '';
+    if (body.replace(/\s/g, '').length > 250) pages.push({ n: Number(parts[i]), t: `[Page ${parts[i]}]` + body.slice(0, 6000) });
+  }
+  if (pages.length < 2) return null;
+  const cnt = {};
+  lib.forEach(e => { const pg = e.page || e.q?.sourcePage; if (pg) cnt[pg] = (cnt[pg] || 0) + 1; });
+  const order = shuffle([...pages]).sort((a, b) => (cnt[a.n] || 0) - (cnt[b.n] || 0));
+  const pick = [];
+  let used = 0;
+  for (const pg of order) {
+    if (pick.length >= 3 && used + pg.t.length > maxChars) break;
+    pick.push(pg); used += pg.t.length;
+    if (pick.length >= Math.max(3, Math.ceil(BATCH / 1.5))) break; // about 1-2 questions per page
+  }
+  pick.sort((a, b) => a.n - b.n);
+  return { text: pick.map(x => x.t).join('\n…\n'), pages: pick.map(x => x.n) };
+}
+// One batch for the permanent offline bank: exam-balanced, aimed at the least-covered pages, cross-checked.
+async function libBatch(pool, s, scope, notify) {
+  const lib = (await libAll()).filter(scope);
+  const misconceptions = await missesFor(scope).catch(() => []);
+  const cov = coverageExcerpt(s.src.text, lib);
+  const src = { ...s.src, mode: 'balanced', split: undefined, misconceptions, history: [...(s.src.history || []), ...lib.map(e => e.q)],
+    ...(cov ? { excerptOverride: cov.text, coverPages: cov.pages } : {}) };
+  let made;
+  try { made = await generateQuiz(withQuota(src, BATCH, lib), BATCH, notify); }
+  catch (err) { if (/No usable/.test(err.message)) return []; throw err; } // everything was a repeat
+  const qs = await checkNew(made, notify);
+  await libAdd(await pool.libMeta(), qs);
+  return qs;
+}
+async function growLib(pool, target, say, stopped) {
+  let fails = 0;
+  for (let guard = 0; guard < 40 && !stopped(); guard++) {
+    const s = await pool.source();
+    if (!s) throw new Error('These pages have not been read yet.');
+    const scope = await pool.scope();
+    const n = (await libAll()).filter(scope).length;
+    if (n >= target) break;
+    say(`Writing + cross-checking new questions… ${n} of ${target} saved`);
+    const got = await withPatience(() => libBatch(pool, s, scope, say), say, stopped);
+    if (got === null) break;
+    if (!got.length && ++fails >= 3) break;
+    await sleep(2500);
+  }
+}
+async function clearScope(scopeFn, pool) {
+  const f = await scopeFn();
+  const ids = new Set((await libAll()).filter(f).map(e => e.id));
+  await libDelete(ids);
+  await purgeFromBanks(ids);
+  if (pool) await pool.update(r => pool.accept(r) ? (r.bank = [], r) : null);
+  return ids.size;
+}
+// ---------- Offline bank tools (UI) ----------
+const libJob = { key: null, stop: false };
+function libToolsCard(key, canRebuild) {
+  return `<div class="card" id="libMgr" data-key="${esc(key)}"><b>🛠 Offline bank tools</b>
+    <div class="muted" id="libHealth" style="margin-top:6px">…</div>
+    <button type="button" class="secondary" data-act="check">✅ Cross-check answers with AI</button>
+    ${canRebuild ? `<button type="button" class="secondary" data-act="rebuild">🔄 Clear &amp; rebuild (wider page coverage)</button>` : ''}
+    <button type="button" class="danger" data-act="clear">🗑 Clear offline bank</button>
+    <button type="button" class="secondary" data-act="stop" hidden>■ Stop</button>
+    <div class="status" id="libStatus" aria-live="polite"></div>
+    <details class="mix"><summary>What these do</summary><ul>
+      <li><b>Cross-check</b>: the AI re-reads the source pages and confirms each saved answer. Wrong keys are corrected (and their stats reset); ambiguous or unsupported questions are removed.</li>
+      <li>Until a question passes a check it is only shown in its original wording, because unchecked reworded scenarios and spare wrong options are where most wrong answers came from.</li>
+      <li><b>Rebuild</b>: deletes these saved questions and writes a fresh set, each batch aimed at the pages with the fewest questions, and cross-checked before saving.</li>
+      <li>New questions are cross-checked automatically (Settings) at the cost of one extra request per batch.</li></ul></details></div>`;
+}
+async function libHealth(scopeFn, pages = []) {
+  const f = await scopeFn(), lib = (await libAll()).filter(f);
+  if (!lib.length) return 'No saved questions here yet.';
+  const v = lib.filter(e => (e.q.vfy || 0) >= VERIFY_V).length;
+  const per = new Map();
+  lib.forEach(e => { const pg = e.page || e.q.sourcePage; if (pg) per.set(pg, (per.get(pg) || 0) + 1); });
+  const miss = pages.filter(pg => !per.has(pg)), noPage = lib.filter(e => !(e.page || e.q.sourcePage)).length;
+  const top = [...per].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([pg, k]) => `p. ${pg} (${k})`).join(', ');
+  return `${qWord(lib.length)} saved · ${v} cross-checked · ${lib.length - v} unchecked` +
+    (pages.length ? `<br>Covers ${pages.length - miss.length} of ${pages.length} pages${top ? ` · most on ${esc(top)}` : ''}` +
+      (miss.length ? `<br>No questions yet: pp. ${esc(fmtPages(miss))} <span class="muted">(figure-only pages are skipped)</span>` : '') : '') +
+    (noPage ? `<br>${noPage} without a page number (older questions)` : '');
+}
+// cfg = { key, scope: () => Promise<filter>, pages: () => [], pool?, rebuild?: async (say, stopped) => {}, clearAll?, after? }
+function wireLibTools(cfg) {
+  const card = () => view.querySelector(`#libMgr[data-key="${CSS.escape(cfg.key)}"]`);
+  const say = (m, err) => { const el = card()?.querySelector('#libStatus'); if (el) { el.textContent = m; el.className = 'status' + (err ? ' error' : ''); } };
+  const refresh = async () => {
+    const c = card(); if (!c) return;
+    c.querySelector('#libHealth').innerHTML = await libHealth(cfg.scope, cfg.pages?.() || []);
+    const busy = !!libJob.key, mine = libJob.key === cfg.key;
+    c.querySelectorAll('[data-act]').forEach(b => { if (b.dataset.act === 'stop') b.hidden = !mine; else b.disabled = busy; });
+  };
+  const run = async fn => {
+    if (libJob.key) return say('Another bank job is still running.', true);
+    if (!isOnline() || !settings.apiKey) return say('Needs internet and your Gemini API key.', true);
+    Object.assign(libJob, { key: cfg.key, stop: false });
+    const stopped = () => libJob.stop;
+    refresh();
+    try { await fn(stopped); }
+    catch (err) { say(err.message, true); }
+    finally { libJob.key = null; await refresh(); cfg.after?.(); }
+  };
+  const c = card(); if (!c) return { refresh };
+  c.querySelector('[data-act=stop]').addEventListener('click', () => { libJob.stop = true; say('Stopping after the current request…'); });
+  c.querySelector('[data-act=check]').addEventListener('click', async () => {
+    const f = await cfg.scope(), lib = (await libAll()).filter(f);
+    if (!lib.length) return say('Nothing saved to check yet.', true);
+    const todo = lib.filter(e => (e.q.vfy || 0) < VERIFY_V).length;
+    const all = !todo;
+    if (all && !confirm(`All ${lib.length} saved questions have already been checked. Check them all again?`)) return;
+    run(async stopped => {
+      const t = await crossCheck(cfg.scope, all, say, stopped);
+      say(`${stopped() ? 'Stopped. ' : 'Done. '}${t.ok} confirmed, ${t.fixed} corrected, ${t.dropped} removed${stopped() ? ' (tap again to continue)' : ''}.`);
+    });
+  });
+  c.querySelector('[data-act=rebuild]')?.addEventListener('click', () => {
+    if (!confirm('Delete the saved offline questions here and write a fresh, cross-checked set? Spaced-repetition progress for these questions is lost. Keep the app open while it works (a few minutes).')) return;
+    run(async stopped => { await cfg.rebuild(say, stopped); if (!stopped()) say('Rebuilt. Fresh questions are cross-checked and spread across the pages.'); });
+  });
+  c.querySelector('[data-act=clear]').addEventListener('click', async () => {
+    if (libJob.key) return say('Wait for the running job, or tap Stop.', true);
+    if (!confirm(cfg.clearAll ? 'Delete EVERY saved offline question and every ready-to-start question, for all chapters? This cannot be undone.' : 'Delete the saved offline questions (and ready-to-start questions) here? This cannot be undone.')) return;
+    const n = cfg.clearAll ? await clearEverything() : await clearScope(cfg.scope, cfg.pool);
+    say(`Cleared ${qWord(n)}. New ones are made while you're online${cfg.clearAll ? '' : ', or tap Rebuild'}.`);
+    await refresh(); cfg.after?.();
+  });
+  refresh();
+  return { refresh };
+}
+async function clearEverything() {
+  const n = (await libAll()).length;
+  await req((await store('library', 'readwrite')).clear());
+  for (const c of await allChapters()) await updateRec('chapters', c.id, r => r ? (r.bank = [], r) : null);
+  await updateRec('meta', 'totd', r => r ? (r.bank = [], r) : null);
+  return n;
+}
+
 // ---------- Quiz ----------
 async function quizView(id, count = settings.count) {
   const c = await getChapter(id);
@@ -1627,7 +1982,7 @@ async function runQuiz(opts) {
     }
   }
 
-  let idx = 0, score = 0;
+  let idx = 0, score = 0, removed = 0;
   const missed = [], rightOnes = [];
   const total = () => qs.length + (pending() ? need : 0);
 
@@ -1668,25 +2023,73 @@ async function runQuiz(opts) {
     $('#after').innerHTML = `
       <div class="explain"><b>${correct ? 'Correct.' : 'Not quite.'}</b> ${esc(q.explanation)}
         ${q.boldTerm ? `<div class="muted" style="margin-top:6px">📌 Textbook key term: <b>${esc(q.boldTerm)}</b>${q.sourcePage ? ` · p. ${q.sourcePage}` : ''}</div>` : ''}<div id="notes">${notesBlock(q, wrongOpts)}</div></div>
+      <div class="two"><button type="button" class="secondary" id="recheckBtn">🔍 Re-check answer</button><button type="button" class="secondary" id="flagBtn">🚩 Remove question</button></div>
+      <div class="status" id="flagSt" aria-live="polite"></div>
       <button type="button" class="primary" id="next">${last ? 'See score' : 'Next'}</button>`;
     $('#next').addEventListener('click', next);
+    wireReport(q, i, correct);
     $('#next').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     fetchNotes(q, wrongOpts).then(ok => { if (ok && live() && qs[idx] === q && $('#notes')) $('#notes').innerHTML = notesBlock(q, wrongOpts); }).catch(() => {});
     if (!opts.noSrs) libMark(q._lib || norm(q.stem), correct, { picked: correct ? null : q.options[i], stem: q.stem }).catch(() => {});
     await record({ stem: q.stem, correct, subtopic: q.subtopic, t: Date.now(), q: savedQ(q), offline: !!q.offline });
   }
 
+  // Lets you report a question that looks wrong: remove it, or have the AI re-check it against the pages (and re-score).
+  function wireReport(q, picked, wasRight) {
+    const id = q._lib || norm(q.stem);
+    let right = wasRight, done = false;
+    const fst = (m, err) => { const el = $('#flagSt'); if (el && qs[idx] === q) { el.textContent = m; el.className = 'status' + (err ? ' error' : ''); } };
+    const lock = () => { done = true; ['#flagBtn', '#recheckBtn'].forEach(s => { const b = $(s); if (b) b.disabled = true; }); };
+    const unscore = () => {
+      if (right) { score--; rightOnes.splice(rightOnes.indexOf(q), 1); }
+      else { const k = missed.findIndex(m => m.q === q); if (k >= 0) missed.splice(k, 1); }
+      removed++;
+    };
+    $('#flagBtn')?.addEventListener('click', async () => {
+      if (done || !confirm("Remove this question from your banks? It also won't count in this score.")) return;
+      lock(); const ids = new Set([id]);
+      await libDelete(ids); await purgeFromBanks(ids); unscore();
+      fst("🗑 Removed. It won't come back and doesn't count in this score.");
+    });
+    $('#recheckBtn')?.addEventListener('click', async () => {
+      if (done) return;
+      if (!isOnline() || !settings.apiKey) return fst('Re-checking needs internet and your API key.', true);
+      lock(); fst('Re-reading the textbook pages…');
+      try {
+        const e = await req((await store('library', 'readonly')).get(id));
+        const base = e?.q || q;
+        const [v] = await reviewItems([base], await sourceFor([e || { q, page: q.sourcePage }]), m => fst(m));
+        if (!v) { done = false; ['#flagBtn', '#recheckBtn'].forEach(s => { const b = $(s); if (b) b.disabled = false; }); return fst("Couldn't get a verdict. Try again.", true); }
+        const nq = applyVerdict(base, v), ids = new Set([id]);
+        if (!nq) { await libDelete(ids); await purgeFromBanks(ids); unscore(); return fst(`🗑 Removed (doesn't count in your score): ${v.reason || 'ambiguous or unsupported.'}`); }
+        const fixed = !!nq._fixed; delete nq._fixed;
+        if (e) await updateRec('library', id, r => { if (!r) return null; r.q = nq; if (fixed) { Object.assign(r, { seen: 0, wrong: 0, lastSeen: 0, miss: [], leech: false }); delete r.srs; } return r; });
+        if (!fixed) return fst(`✅ The keyed answer holds up. ${v.reason || ''}`);
+        await purgeFromBanks(ids);
+        const good = nq.options[nq.answerIndex], k = q.options.findIndex(o => norm(o) === norm(good));
+        if (k < 0) return fst(`✏️ Corrected in your bank: ${good}. ${v.reason || ''}`);
+        view.querySelectorAll('.opt').forEach(b => { const bi = Number(b.dataset.i); b.classList.remove('correct', 'wrong');
+          if (bi === k) b.classList.add('correct'); else if (bi === picked) b.classList.add('wrong'); });
+        const nowRight = picked === k, fq = { ...q, answerIndex: k, explanation: nq.explanation, notes: {} };
+        if (nowRight && !right) { score++; const m = missed.findIndex(x => x.q === q); if (m >= 0) missed.splice(m, 1); }
+        if (!nowRight && right) { score--; rightOnes.splice(rightOnes.indexOf(q), 1); missed.push({ q: fq, picked }); }
+        if (!nowRight && !right) { const m = missed.find(x => x.q === q); if (m) m.q = fq; }
+        right = nowRight;
+        fst(`✏️ Corrected: the right answer is "${good}". ${v.reason || ''} Your score has been updated.`);
+      } catch (err) { fst('Re-check failed: ' + err.message, true); }
+    });
+  }
   function renderEnd() {
-    const n = idx;
+    const n = Math.max(0, idx - removed);
     const checks = shuffle(rightOnes.filter(q => q.why?.options?.length)).slice(0, 3).map(q => ({ ...q, why: fitOptions(q.why) }));
-    const pct = Math.round(score * 100 / n);
-    const short = n < count;
+    const pct = n ? Math.round(score * 100 / n) : 0;
+    const short = idx < count;
     view.innerHTML = `
       <div class="card center">
         <div class="score">${score} / ${n}</div>
         <div class="muted">${pct}% · CSCS pass mark is a scaled score of 70</div>
       </div>
-      ${short && !fixed ? `<div class="card warn">Only ${qWord(n)} of ${count} could be loaded${failure ? `: ${esc(failure.message)}` : '.'}</div>` : ''}
+      ${short && !fixed ? `<div class="card warn">Only ${qWord(idx)} of ${count} could be loaded${failure ? `: ${esc(failure.message)}` : '.'}</div>` : ''}
       ${mixed && !fixed ? `<div class="card muted">${qWord(mixed)} came from your offline bank because new ones couldn't be made in time.</div>` : ''}
       ${missed.length && !opts.isRetry ? `<button type="button" class="primary" id="retryMissed">🔁 Retry the ${qWord(missed.length)} you missed</button>
         <div class="muted center">A separate short round with reworded stems and fresh wrong options, so nothing repeats inside this test.</div>` : ''}
@@ -1835,6 +2238,7 @@ async function totdView() {
       <div class="muted">Busy at night? Set tonight's pages earlier in the day and tap this. Keep the app open for a minute or two while questions are saved on this device.</div>
       <button class="secondary" type="button" id="reviewBtn">📚 Offline mix for these pages</button>
       <div class="muted center" id="libInfo" aria-live="polite"></div>
+      ${libToolsCard('totd', true)}
       <div class="status" id="status" aria-live="polite"></div>
       ${t.history.length ? `<button class="secondary" type="button" id="resetBtn">Reset Test of the Day history</button>` : ''}
     </form>`;
@@ -1923,7 +2327,17 @@ async function totdView() {
   });
   $('#reviewBtn').addEventListener('click', () => startOffline(totdOpts(totdPool(t.bankSig || ''), getCount())));
   const libNote = () => showLib(pagesScope(allPagesOf()));
-  [pagesInp, todayInp].forEach(el => el.addEventListener('input', libNote)); libNote();
+  const tools = wireLibTools({ key: 'totd', scope: () => pagesScope(allPagesOf()), pages: allPagesOf, after: libNote,
+    rebuild: async (say, stopped) => {
+      const cur = await getTotd();
+      if (!cur.src || !cur.bankSig) throw new Error('Tap "Prepare for later" once for these pages first (it reads them from the PDF), then rebuild.');
+      if (fmtPages(allPagesOf()) !== cur.pages) throw new Error('The page boxes changed since you last started or prepared. Tap "Prepare for later" for this selection first, then rebuild.');
+      const pool = totdPool(cur.bankSig);
+      await clearScope(() => pagesScope(pagesOf(cur.pages)), pool);
+      await growLib(pool, libTarget() || 40, say, stopped);
+      fillBank(pool);
+    } });
+  [pagesInp, todayInp].forEach(el => el.addEventListener('input', () => { libNote(); tools.refresh(); })); libNote();
   view.querySelectorAll('.chip').forEach(b => b.addEventListener('click', () => setTimeout(libNote)));
   $('#f').addEventListener('submit', e => { e.preventDefault(); go(true); });
   $('#prepBtn').addEventListener('click', () => go(false));
@@ -2091,6 +2505,8 @@ async function reviewView() {
       <details class="mix"><summary>By exam domain</summary><ul>${domains.map(x => `<li>${esc(x.d)}: ${x.acc == null ? 'no answers yet' : `${pct(x.acc)} correct (${x.seen} answered)`} · ${pct(x.share)} of scored items</li>`).join('')}</ul></details>
     </div>
 
+    <h2>Offline bank · all chapters</h2>
+    ${libToolsCard('all', false)}
     <h2>Leeches · failed ${LEECH_AT}+ times (${leeches.length})</h2>
     ${leeches.length ? leeches.map(e => `<div class="card"><b>${esc(e.q.gist || e.q.stem)}</b>
       <div class="muted">Re-read: ${esc(where(e) || 'the chapter this came from')}</div>
@@ -2104,6 +2520,7 @@ async function reviewView() {
       <div class="muted" style="margin-top:8px">New AI questions for these pages use these mix-ups as tempting wrong options on related facts, and remixed versions keep your old wrong pick as an option.</div></div>`
       : '<div class="card muted">No mistakes logged yet.</div>'}`;
   const getCount = wireCount();
+  wireLibTools({ key: 'all', scope: async () => () => true, clearAll: true });
   $('#dueBtn').addEventListener('click', () => startReview('due', getCount()));
   $('#mixBtn').addEventListener('click', () => startReview('mixed', getCount()));
   $('#drillBtn')?.addEventListener('click', () => startReview('drill', getCount(), weakest.map(r => r.key)));
@@ -2137,6 +2554,7 @@ function settingsView() {
       <select id="optn"><option value="3" ${optN() === 3 ? 'selected' : ''}>3 (current CSCS exam format)</option><option value="4" ${optN() === 4 ? 'selected' : ''}>4</option></select>
       <div class="muted">Matches the real exam. Saved questions are re-fitted automatically.</div>
       <label class="chk"><input id="figs" type="checkbox" ${settings.figures ? 'checked' : ''}><span>Data figures (tables and graphs)<small>Only for outline tasks that involve interpreting data (test results, statistics, research, exercise responses), at most 1 in 6 questions.</small></span></label>
+      <label class="chk"><input id="verifyChk" type="checkbox" ${settings.verify ? 'checked' : ''}><span>Cross-check new questions before saving<small>A second AI pass confirms each answer against the textbook pages; wrong keys are fixed, ambiguous items dropped. Uses one extra request per batch.</small></span></label>
       <button class="primary" type="submit">Save</button>
       <button class="secondary" type="button" id="test">Test my key</button>
       <div class="status" id="status"></div>
@@ -2156,6 +2574,7 @@ function settingsView() {
     $('#lib').value = settings.libSize;
     settings.optCount = $('#optn').value === '4' ? 4 : 3;
     settings.figures = $('#figs').checked;
+    settings.verify = $('#verifyChk').checked;
     saveSettings();
   };
   $('#f').addEventListener('submit', e => { e.preventDefault(); read(); status.className = 'status'; status.textContent = 'Saved.'; });
@@ -2206,11 +2625,8 @@ async function warmUp() {
         const scope = await p.scope();
         const lib = (await libAll()).filter(scope);
         if (lib.length >= libTarget()) break;
-        try {
-          const misconceptions = await missesFor(scope).catch(() => []);
-          const qs = await generateQuiz(withQuota({ ...s.src, misconceptions, history: [...(s.src.history || []), ...lib.map(e => e.q)] }, BATCH, lib), BATCH, noop);
-          await libAdd(await p.libMeta(), qs);
-        } catch { failed = true; break; }
+        if (libJob.key) break; // a rebuild / cross-check is already using the quota
+        try { await libBatch(p, s, scope, noop); } catch { failed = true; break; }
       }
     }
   } catch { failed = true; }
