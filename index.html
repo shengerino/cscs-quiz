@@ -108,6 +108,23 @@
   .fig th { background: var(--bg); }
   .fig svg { width: 100%; max-width: 480px; height: auto; display: block; color: var(--text); }
   .fig details { font-size: 13px; margin-top: 4px; }
+  .vis { margin: 12px 0 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+  .vis .vcap { font-size: 13px; color: var(--muted); margin-top: 8px; }
+  .flow { display: flex; flex-direction: column; align-items: stretch; }
+  .flow .step { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--bg); font-size: 14px; }
+  .flow .step b { display: block; }
+  .flow .step span { color: var(--muted); font-size: 13px; }
+  .flow .step.hi { border-color: var(--accent); box-shadow: inset 4px 0 0 var(--accent); }
+  .flow .arw { text-align: center; color: var(--muted); line-height: 1; padding: 3px 0; font-size: 16px; }
+  .scalebox { position: relative; height: 30px; background: var(--line); border-radius: 6px; margin: 26px 0 8px; }
+  .scalebox .band { position: absolute; top: 0; bottom: 0; background: var(--accent); border-right: 2px solid var(--card);
+    color: var(--accent-text); font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center; overflow: hidden; white-space: nowrap; }
+  .scalebox .band.hi { outline: 3px solid var(--good-line); outline-offset: -3px; }
+  .scalebox .mk { position: absolute; top: -22px; transform: translateX(-50%); font-size: 12px; font-weight: 700; white-space: nowrap; }
+  .scalebox .mkl { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--text); transform: translateX(-1px); }
+  .scalelist { margin: 4px 0 0; padding-left: 18px; font-size: 13px; }
+  .scalelist li.hi { font-weight: 700; }
+  .fig tr.hi td { font-weight: 700; background: var(--good); }
   .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; margin-top: 4px; }
   .legend svg { width: 28px; height: 10px; display: inline; vertical-align: middle; }
   .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 4px; }
@@ -130,7 +147,7 @@
 <script type="module">
 // ---------- Config ----------
 // App version shown on the home page. Bump by 1 with every update.
-const APP_VERSION = 6;
+const APP_VERSION = 8;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.min.mjs';
 const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.worker.min.mjs';
 
@@ -330,7 +347,7 @@ function wirePicker() {
 }
 const checkedTopics = () => [...view.querySelectorAll('input[name=topic]:checked')].map(i => i.value);
 
-const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '',count: 22, bankSize: 30, libSize: 80, optCount: 3, figures: true, verify: true };
+const DEFAULTS = { apiKey: '', model: 'gemini-3.8-flash', backupModel: '',count: 22, bankSize: 30, libSize: 80, optCount: 3, figures: true, visuals: true, verify: true };
 const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('cscs-settings') || '{}'));
 const saveSettings = () => localStorage.setItem('cscs-settings', JSON.stringify(settings));
 // Answer options per question. The current CSCS exam uses 3; switch to 4 in Settings if your official materials differ.
@@ -347,6 +364,7 @@ backBtn.addEventListener('click', () => backFn && backFn());
 document.getElementById('gearBtn').addEventListener('click', () => settingsView());
 
 function setBar(title, back) {
+  runQuiz.current = null; // leaving a quiz: its background question requests stop
   titleEl.textContent = title;
   backFn = back;
   backBtn.hidden = !back;
@@ -807,6 +825,16 @@ QUESTION FORMS (only forms that appear on the real exam; they NEVER change the c
   test types, periodization models, etc.), make some items discriminate between them, with the confusable concept as
   the most tempting distractor (style "contrast").
 Explanations must justify the correct answer and briefly say why the most tempting distractor is wrong.
+QUALITY RULES (items breaking any of these are automatically rejected):
+- The stem (and every altStem) must NOT contain the correct option's key words or an obvious synonym/derivative of them
+(e.g. never describe "plyometric drills" and then ask which training type it is, with "Plyometric training" as the
+answer). Describe the situation or mechanism instead, so the student must know the concept.
+- All options (including extraDistractors) must be the same kind of thing (all hormones, all loads, all muscle actions,
+all %1RM values...), the same grammatical form, and about the same length (within roughly +/-30%). The correct option
+must not be the longest, the most detailed, the most qualified, or the only one using wording from the stem.
+- Wrong options must be plausible to a student who half-knows the topic (common misconceptions, confusable concepts),
+never silly or obviously off-topic.
+- The explanation must be at least two sentences.
 In the excerpt, **double asterisks** mark words printed in bold in the textbook (its key terms). They are formatting
 only: never copy asterisks into any question, option or explanation.
 Every question in a set must test a DIFFERENT fact: no two questions may share the same correct answer, no question may
@@ -821,6 +849,92 @@ At most 1 in every 6 questions. Values must be realistic and consistent with the
 "the table" or "the graph", and every altStem must refer to the same figure. Line graphs: numeric x and y per series.
 Bar graphs: "columns" are the category labels and each series has one y value per column. Tables: "columns" are headers
 and each row has one cell per column. Otherwise omit "figure".`;
+
+// ---------- Explanation graphics ----------
+// A small graphic shown under the explanation AFTER you answer, only when it genuinely helps: a process/cause-effect
+// chain, a cycle, a side-by-side comparison of confusable concepts, numeric zones on a scale, or a textbook curve.
+const VISUAL_RULE = `EXPLANATION GRAPHIC ("visual"): for EVERY question decide whether a simple graphic would make the explanation
+clearly easier to understand. Use one ONLY when it genuinely helps (roughly 1 in 3 questions); otherwise set kind "none".
+- "flow": a process, sequence or cause -> effect chain, 2-7 short steps (e.g. steps of muscle contraction, phases of the
+  stretch-shortening cycle, how a rise in one variable changes another). "cycle": the same, but a loop (feedback loops,
+  training cycles).
+- "compare": a small table contrasting the correct concept with the confusable one(s): "columns" = ["Feature", concept A,
+  concept B(, C)], each row = one feature with one cell per column, at most 6 rows.
+- "scale": numeric zones on one axis ("bands" with from/to and a short label, plus "unit"), e.g. %1RM or rep ranges per
+  training goal, heart-rate zones, rest-period ranges. Optional "marker" (+ "markerLabel") at the value the answer is about.
+- "line" or "bar": a relationship the textbook describes (force-velocity, length-tension, lactate threshold, EPOC,
+  hormone response over time), with realistic values. Same data format as DATA FIGURES.
+Set "highlight" to the 1-based step / band / row that holds the answer (0 if none). Every value and label must be correct
+per the textbook and consistent with the explanation and the correct answer, and it must suit every altStem (it is general
+to the concept, not to one scenario). It is only shown AFTER answering, so it may show the answer. Labels at most ~6 words,
+step "detail" at most ~15 words. "caption": one sentence telling the student what to notice.`;
+const VISUAL_KINDS = ['none', 'flow', 'cycle', 'compare', 'scale', 'line', 'bar'];
+const VISUAL_SCHEMA = { type: 'OBJECT', properties: {
+  kind: { type: 'STRING', enum: VISUAL_KINDS }, title: { type: 'STRING' }, caption: { type: 'STRING' }, highlight: { type: 'INTEGER' },
+  steps: { type: 'ARRAY', items: { type: 'OBJECT', properties: { label: { type: 'STRING' }, detail: { type: 'STRING' } }, required: ['label'] } },
+  columns: { type: 'ARRAY', items: { type: 'STRING' } },
+  rows: { type: 'ARRAY', items: { type: 'OBJECT', properties: { cells: { type: 'ARRAY', items: { type: 'STRING' } } }, required: ['cells'] } },
+  bands: { type: 'ARRAY', items: { type: 'OBJECT', properties: { label: { type: 'STRING' }, from: { type: 'NUMBER' }, to: { type: 'NUMBER' } }, required: ['label', 'from', 'to'] } },
+  unit: { type: 'STRING' }, marker: { type: 'NUMBER' }, markerLabel: { type: 'STRING' },
+  xLabel: { type: 'STRING' }, yLabel: { type: 'STRING' },
+  series: { type: 'ARRAY', items: { type: 'OBJECT', properties: { name: { type: 'STRING' }, x: { type: 'ARRAY', items: { type: 'NUMBER' } },
+    y: { type: 'ARRAY', items: { type: 'NUMBER' } } }, required: ['name', 'y'] } },
+}, required: ['kind'] };
+const clip = (x, n) => { x = String(x ?? '').replace(/\*\*/g, '').trim(); return x.length > n ? x.slice(0, n - 1) + '…' : x; };
+function cleanVisual(v) {
+  if (!v || typeof v !== 'object' || !VISUAL_KINDS.includes(v.kind) || v.kind === 'none') return null;
+  const kind = v.kind, title = clip(v.title, 80), caption = clip(v.caption, 220);
+  const hl = Number.isInteger(Number(v.highlight)) ? Number(v.highlight) : 0;
+  if (kind === 'flow' || kind === 'cycle') {
+    const steps = (Array.isArray(v.steps) ? v.steps : []).map(x => ({ label: clip(x?.label, 70), detail: clip(x?.detail, 140) })).filter(x => x.label);
+    if (steps.length < 2 || steps.length > 8) return null;
+    return { kind, title, caption, steps, highlight: hl >= 1 && hl <= steps.length ? hl : 0 };
+  }
+  if (kind === 'compare') {
+    const columns = strList(v.columns).map(x => clip(x, 40));
+    const rows = (Array.isArray(v.rows) ? v.rows : []).map(r => (Array.isArray(r?.cells) ? r.cells : Array.isArray(r) ? r : []).map(x => clip(x, 90)));
+    if (columns.length < 2 || columns.length > 5 || !rows.length || rows.length > 8 || rows.some(r => r.length !== columns.length)) return null;
+    return { kind, title, caption, columns, rows, highlight: hl >= 1 && hl <= rows.length ? hl : 0 };
+  }
+  if (kind === 'scale') {
+    const bands = (Array.isArray(v.bands) ? v.bands : []).map(b => ({ label: clip(b?.label, 40), from: Number(b?.from), to: Number(b?.to) }))
+      .filter(b => b.label && Number.isFinite(b.from) && Number.isFinite(b.to) && b.to > b.from).sort((a, b) => a.from - b.from);
+    if (bands.length < 2 || bands.length > 7) return null;
+    const marker = Number.isFinite(Number(v.marker)) && v.marker !== null && v.marker !== '' ? Number(v.marker) : null;
+    return { kind, title, caption, bands, unit: clip(v.unit, 20), marker, markerLabel: clip(v.markerLabel, 40), highlight: hl >= 1 && hl <= bands.length ? hl : 0 };
+  }
+  const f = cleanFigure({ ...v, kind });
+  return f ? { ...f, caption } : null;
+}
+function renderVisual(v) {
+  if (!v) return '';
+  const cap = v.title ? `<div class="cap">${esc(v.title)}</div>` : '';
+  const foot = v.caption ? `<div class="vcap">💡 ${esc(v.caption)}</div>` : '';
+  let body = '';
+  if (v.kind === 'flow' || v.kind === 'cycle') {
+    body = `<div class="flow" role="list">${v.steps.map((st, i) => `${i ? '<div class="arw" aria-hidden="true">↓</div>' : ''}
+      <div class="step${v.highlight === i + 1 ? ' hi' : ''}" role="listitem"><b>${i + 1}. ${esc(st.label)}</b>${st.detail ? `<span>${esc(st.detail)}</span>` : ''}</div>`).join('')}
+      ${v.kind === 'cycle' ? `<div class="arw">↺ back to 1. ${esc(v.steps[0].label)}</div>` : ''}</div>`;
+  } else if (v.kind === 'compare') {
+    body = `<table aria-label="${esc(v.title)}"><thead><tr>${v.columns.map(c => `<th scope="col">${esc(c)}</th>`).join('')}</tr></thead>
+      <tbody>${v.rows.map((r, i) => `<tr${v.highlight === i + 1 ? ' class="hi"' : ''}>${r.map((c, j) => j ? `<td>${esc(c)}</td>` : `<th scope="row">${esc(c)}</th>`).join('')}</tr>`).join('')}</tbody></table>`;
+  } else if (v.kind === 'scale') {
+    const vals = v.bands.flatMap(b => [b.from, b.to]).concat(v.marker != null ? [v.marker] : []);
+    const lo = Math.min(...vals), hi = Math.max(...vals), span = hi - lo || 1;
+    const pc = x => ((x - lo) / span * 100).toFixed(2);
+    const u = v.unit ? ' ' + esc(v.unit) : '';
+    const op = i => (0.35 + 0.6 * (i + 1) / v.bands.length).toFixed(2);
+    body = `<div class="scalebox" role="img" aria-label="${esc(v.title || 'Scale')}">
+      ${v.bands.map((b, i) => { const w = (b.to - b.from) / span * 100;
+        return `<div class="band${v.highlight === i + 1 ? ' hi' : ''}" style="left:${pc(b.from)}%;width:${w.toFixed(2)}%;opacity:${v.highlight && v.highlight !== i + 1 ? 0.45 : op(i)}">${w >= 18 ? esc(b.label) : ''}</div>`; }).join('')}
+      ${v.marker != null ? `<div class="mkl" style="left:${pc(v.marker)}%"></div><div class="mk" style="left:${Math.min(92, Math.max(8, Number(pc(v.marker))))}%">▼ ${esc(v.markerLabel || fmtN(v.marker))}</div>` : ''}
+    </div><ul class="scalelist">${v.bands.map((b, i) => `<li${v.highlight === i + 1 ? ' class="hi"' : ''}>${esc(b.label)}: ${fmtN(b.from)}–${fmtN(b.to)}${u}</li>`).join('')}</ul>`;
+  } else {
+    return `<div class="vis">${renderFigure(v)}${foot}</div>`;
+  }
+  return `<div class="vis fig">${cap}${body}${foot}</div>`;
+}
+const visualsOn = () => settings.visuals !== false;
 
 function randomExcerpt(text, maxChars) {
   if (text.length <= maxChars) return text;
@@ -874,6 +988,78 @@ const dupOf = (q, list) => list.some(o => o && o !== q && isDup(q, o));
 const asQ = h => h?.q?.stem ? h.q : h;
 
 const STYLES = ['recall', 'scenario', 'contrast', 'link', 'data'];
+
+// ---------- Quality control (QC) ----------
+// Deterministic checks applied to every question, both when the AI writes it and every time the offline mix
+// shows it. They catch the classic flaws that make a practice item worthless:
+//  - the stem gives away the answer (the correct option's key words appear in the stem, but not the wrong ones'),
+//  - the correct option stands out by length or form (e.g. one long detailed option next to two short ones),
+//  - wrong options that don't match the correct one in style (a number among phrases, a 2-word option next to a sentence),
+//  - missing explanation.
+// Remixed (offline) versions only use stems and distractors that pass, so remixing can't create these flaws.
+const stemW = w => /^\d/.test(w) || w.length <= 4 ? w : w.replace(/(ing|ed|es|e|s|ly)$/, '');
+const QC_GENERIC = new Set(('athlete athletes client clients coach coaches player players team training trained exercise exercises ' +
+  'program programs session sessions use using used person people individual following type types level levels').split(' ').map(stemW));
+const ROMAN = /^(i|ii|iii|iv|v|iia|iib|iix)$/;
+const ctoks = s => new Set([...toks(s)].filter(w => /\d/.test(w) || ROMAN.test(w) || w.length >= 3).map(stemW).filter(w => !QC_GENERIC.has(w)));
+const flat = s => ' ' + String(s || '').toLowerCase().replace(/[^a-z0-9%]+/g, ' ').trim() + ' ';
+// True if the stem hands the student the answer.
+function qcLeak(stem, correct, wrongs) {
+  const S = ctoks(stem), C = ctoks(correct);
+  const fs = flat(stem), fc = flat(correct).trim();
+  // The full correct option appears word-for-word in the stem, and no wrong option does.
+  if (fc.length >= 5 && fs.includes(' ' + fc + ' ') && !wrongs.some(w => { const fw = flat(w).trim(); return fw.length >= 3 && fs.includes(' ' + fw + ' '); })) return true;
+  if (!C.size) return false;
+  const cov = X => X.size ? [...X].filter(w => S.has(w)).length / X.size : 0;
+  const cc = cov(C), cw = Math.max(0, ...wrongs.map(w => cov(ctoks(w))));
+  return cc >= 0.67 && cc - cw >= 0.5;
+}
+const shapeOf = o => /^\s*[~≈<>≤≥±-]?\s*\d/.test(o) || /^\s*\d/.test(o) ? 'num' : /^[a-z]/.test(o) ? 'lower' : 'text';
+// Correct option is conspicuously longer than every wrong one.
+function lengthCue(correct, wrongs) {
+  if (!wrongs.length) return false;
+  const lc = correct.length, mw = Math.max(...wrongs.map(w => w.length));
+  return lc > 1.6 * mw && lc - mw >= 15;
+}
+// How badly a wrong option clashes with the correct one in length / form (lower = better match).
+function clash(correct, o) {
+  const wc = x => x.trim().split(/\s+/).length;
+  return Math.abs(Math.log((o.length + 4) / (correct.length + 4))) + 0.25 * Math.abs(Math.log(wc(o) / wc(correct)))
+    + ((shapeOf(o) === 'num') !== (shapeOf(correct) === 'num') ? 1.5 : 0);
+}
+// Chooses k wrong options that best match the correct one. Original (AI-written) options are preferred;
+// spare distractors are only swapped in when they fit at least as well.
+function pickWrongs(correct, pool, k, original = new Set(), must = [], spareBias = 0.3) {
+  const kc = norm(correct), seen = new Set([kc]), cands = [];
+  for (const o of [...must, ...pool]) {
+    const n = norm(o);
+    if (!n || seen.has(n) || /\b(all|none|both) of the\b/i.test(o) || jac(toks(o), toks(correct)) >= 0.8) continue;
+    seen.add(n);
+    const orig = original.has(o) || must.includes(o);
+    cands.push({ o, orig, c: clash(correct, o) + (orig ? 0 : spareBias) + Math.random() * 0.2 - (must.includes(o) ? 0.5 : 0) });
+  }
+  // Spare distractors that clash badly in form are never used; the AI's own options always stay eligible.
+  return cands.filter(x => x.orig || x.c < 1.2).sort((a, b) => a.c - b.c).slice(0, k).map(x => x.o);
+}
+// Full check of a stored / generated question. Returns '' if it passes, else the reason.
+function qcProblem(q) {
+  if (!q || !Array.isArray(q.options) || !Number.isInteger(q.answerIndex) || !q.options[q.answerIndex]) return 'broken item';
+  const correct = q.options[q.answerIndex], wrongs = q.options.filter((_, i) => i !== q.answerIndex);
+  if (qcLeak(q.stem, correct, wrongs)) return 'the question gives away the answer';
+  if (String(q.explanation || '').trim().length < 15) return 'no real explanation';
+  const best = pickWrongs(correct, [...wrongs, ...(q.extraDistractors || [])], optN() - 1, new Set(wrongs));
+  if (best.length < optN() - 1) return 'not enough plausible wrong options';
+  if (lengthCue(correct, best)) return 'the correct option stands out by length';
+  return '';
+}
+const qcCache = new Map();
+function qcEntry(e) {
+  const k = e.id + '|' + e.q.stem + '|' + e.q.answerIndex + '|' + (e.q.options || []).join('|');
+  let v = qcCache.get(e.id);
+  if (!v || v.k !== k) { v = { k, p: qcProblem(e.q) }; qcCache.set(e.id, v); }
+  return v.p;
+}
+
 function cleanWhy(w) {
   if (!w || typeof w.stem !== 'string' || !w.stem.trim()) return null;
   const o = strList(w.options), a = Number(w.answerIndex);
@@ -921,11 +1107,16 @@ function cleanQuestions(qs, avoid) {
     if (new Set(opts.map(norm)).size !== opts.length) continue;
     if (opts.some(o => /\b(all|none|both) of the (above|following)\b|^(true|false)$/i.test(o))) continue;
     const correct = opts[ai], wrongAll = opts.filter((_, i) => i !== ai);
-    const options = shuffle([correct, ...wrongAll.slice(0, N - 1)]);
+    // QC: reject items whose stem gives the answer away; pick the best-matching wrong options; reject length giveaways.
+    if (qcLeak(q.stem, correct, wrongAll)) continue;
+    if (String(q.explanation || '').trim().length < 15) continue;
+    const wrongs = pickWrongs(correct, [...wrongAll, ...strList(q.extraDistractors)], N - 1, new Set(wrongAll));
+    if (wrongs.length < N - 1 || lengthCue(correct, wrongs)) continue;
+    const options = shuffle([correct, ...wrongs]);
     const taken = new Set(options.map(norm));
-    const extraDistractors = [...wrongAll.slice(N - 1), ...strList(q.extraDistractors)]
-      .filter(x => { const k = norm(x); if (!k || taken.has(k) || /\b(all|none|both) of the\b/i.test(x)) return false; taken.add(k); return true; }).slice(0, 6);
-    const altStems = strList(q.altStems).filter(x => norm(x) !== key).slice(0, 3);
+    const extraDistractors = [...wrongAll, ...strList(q.extraDistractors)]
+      .filter(x => { const k = norm(x); if (!k || taken.has(k) || /\b(all|none|both) of the\b/i.test(x) || clash(correct, x) >= 1.2) return false; taken.add(k); return true; }).slice(0, 6);
+    const altStems = strList(q.altStems).filter(x => norm(x) !== key && !qcLeak(x, correct, wrongAll)).slice(0, 3);
     const notes = {};
     for (const w of Array.isArray(q.whyWrong) ? q.whyWrong : [])
       if (typeof w?.option === 'string' && typeof w?.reason === 'string' && w.reason.trim()) notes[norm(w.option)] = w.reason.trim();
@@ -935,8 +1126,10 @@ function cleanQuestions(qs, avoid) {
     const sp = Number(q.sourcePage);
     const c = { ...q, options, answerIndex: options.indexOf(correct), altStems, extraDistractors, notes,
       why: cleanWhy(q.why), figure, style: STYLES.includes(q.style) ? q.style : '', keyTerms: strList(q.keyTerms).slice(0, 4),
-      sourcePage: Number.isInteger(sp) && sp > 0 ? sp : 0, _lib: key };
+      sourcePage: Number.isInteger(sp) && sp > 0 ? sp : 0, _lib: key,
+      visual: visualsOn() ? cleanVisual(q.visual) : null, vchk: visualsOn() && q.visual ? 1 : 0 };
     delete c.whyWrong;
+    if (!c.visual) delete c.visual;
     if (!c.figure) delete c.figure;
     if (dupOf(c, prior) || dupOf(c, out)) continue;
     out.push(c);
@@ -948,32 +1141,64 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 let onRetry = null; // optional UI hook
 // Backup models: one or more names, separated by commas.
 const backupList = () => String(settings.backupModel || '').split(/[,\n]/).map(x => x.trim()).filter(Boolean);
-// Rotates through main + backup models each round (a different model is often free when one is busy),
-// then waits with exponential backoff + random jitter before the next round.
-async function callGemini(body, notify = onRetry) {
-  let models = [settings.model, ...backupList()].filter((m, i, a) => m && a.indexOf(m) === i);
-  const rounds = [0, 4000, 10000, 20000, 40000];
-  let lastErr;
-  for (let r = 0; r < rounds.length && models.length; r++) {
-    if (rounds[r]) {
-      const wait = rounds[r] + Math.round(Math.random() * 2000);
-      notify?.(`Google's servers are busy. Trying again in ${Math.round(wait / 1000)}s (round ${r + 1} of ${rounds.length})…`);
-      await sleep(wait);
+// Rotates through main + backup models. Busy servers and per-minute free-tier limits are WAITED OUT (using the
+// retry delay Google sends back) instead of failing, so a long quiz keeps loading. Only hard problems throw:
+// bad key, model not found on every model, or the daily quota used up on every model.
+const modelCool = new Map(); // model -> time it can be used again (per-minute limit)
+const modelDead = new Map(); // model -> time it can be used again (daily quota / not found)
+function retryMsOf(data, msg) {
+  for (const d of data?.error?.details || []) {
+    const m = String(d?.retryDelay || '').match(/([\d.]+)s/);
+    if (m) return Math.ceil(Number(m[1]) * 1000);
+  }
+  const m = String(msg || '').match(/retry in ([\d.]+)\s*s/i);
+  return m ? Math.ceil(Number(m[1]) * 1000) : 0;
+}
+async function callGemini(body, notify = onRetry, { maxWait = 240000 } = {}) {
+  const all = [settings.model, ...backupList()].filter((m, i, a) => m && a.indexOf(m) === i);
+  const t0 = Date.now();
+  let lastErr = null, busyRound = 0;
+  for (;;) {
+    const now = Date.now();
+    const alive = all.filter(m => (modelDead.get(m) || 0) <= now);
+    if (!alive.length) {
+      const e = new Error((lastErr?.message || 'No model is available.') + (backupList().length ? '' : ' Tip: add backup models in Settings.'));
+      e.fatal = true; throw e;
     }
-    for (const model of [...models]) {
+    const ready = alive.filter(m => (modelCool.get(m) || 0) <= now);
+    if (!ready.length) {
+      const until = Math.min(...alive.map(m => modelCool.get(m) || 0));
+      if (until - t0 > maxWait) throw lastErr || new Error('Free-tier limit reached. Try again in a minute.');
+      for (let left = Math.ceil((until - Date.now()) / 1000); left > 0; left--) {
+        notify?.(`Free-tier per-minute limit reached. Continuing in ${left}s…`);
+        await sleep(1000);
+      }
+      continue;
+    }
+    let allBusy = true;
+    for (const model of ready) {
       try { return await callGeminiOnce(body, model); }
       catch (err) {
         lastErr = err;
-        if (err.skipModel && models.length > 1) { models = models.filter(m => m !== model); notify?.(`${model}: ${err.short}. Using the other model(s)…`); continue; }
+        if (err.rate) { modelCool.set(model, Date.now() + (err.retryMs || 30000) + 1000); allBusy = false;
+          if (ready.length > 1) notify?.(`${model}: per-minute limit. Trying the next model…`); continue; }
+        if (err.dead) { modelDead.set(model, Date.now() + (err.deadMs || 6 * 3600e3)); allBusy = false;
+          notify?.(`${model}: ${err.short}.${alive.length > 1 ? ' Using the other model(s)…' : ''}`); continue; }
         if (!err.busy) throw err;
-        if (models.length > 1) notify?.(`${model} is busy. Trying the next model…`);
+        if (ready.length > 1) notify?.(`${model} is busy. Trying the next model…`);
       }
     }
+    if (allBusy) {
+      const waits = [3000, 6000, 12000, 20000, 30000];
+      const wait = waits[Math.min(busyRound++, waits.length - 1)] + Math.round(Math.random() * 1500);
+      if (Date.now() + wait - t0 > maxWait) throw lastErr;
+      notify?.(`Google's servers are busy. Trying again in ${Math.round(wait / 1000)}s…`);
+      await sleep(wait);
+    }
   }
-  throw new Error(lastErr.message + (backupList().length ? '' : ' Tip: add backup models in Settings.'));
 }
 
-const REQUEST_TIMEOUT = 120000;
+const REQUEST_TIMEOUT = 150000;
 async function callGeminiOnce(body, model) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   let r;
@@ -992,29 +1217,38 @@ async function callGeminiOnce(body, model) {
       const e = new Error(`Google took too long to answer (${model}). The servers are probably busy.`);
       e.busy = true; throw e;
     }
-    throw new Error('Network error. Check your internet connection.');
+    const e = new Error('Network error. Check your internet connection.');
+    e.busy = true; throw e; // brief drop-outs (e.g. on mobile) are retried
   }
   const data = await r.json().catch(() => ({}));
   clearTimeout(timer);
   if (!r.ok) {
     const msg = data?.error?.message || `HTTP ${r.status}`;
     if (r.status === 429) {
-      const e = new Error('Free-tier limit reached. Wait a minute and try again. (' + msg + ')');
-      e.skipModel = true; e.short = 'free-tier limit reached'; throw e;
+      if (/per ?day|daily|PerDay/i.test(msg + JSON.stringify(data?.error?.details || ''))) {
+        const e = new Error(`Daily free-tier quota used up for ${model}. (${msg})`);
+        e.dead = true; e.short = 'daily quota used up'; throw e;
+      }
+      const e = new Error('Free-tier per-minute limit reached. (' + msg + ')');
+      e.rate = true; e.retryMs = retryMsOf(data, msg) || 30000; throw e;
     }
     if (r.status === 404) {
       const e = new Error(`Model "${model}" not found. Change the model name in Settings. (${msg})`);
-      e.skipModel = true; e.short = 'model not found'; throw e;
+      e.dead = true; e.deadMs = 365 * 864e5; e.short = 'model not found'; throw e;
     }
-    if (r.status === 503 || r.status === 500 || r.status === 504 || /overloaded|high demand|unavailable|deadline/i.test(msg)) {
-      const e = new Error(`Google's servers are overloaded right now (${model}). Try again in a few minutes.`);
+    if (r.status === 400 || r.status === 401 || r.status === 403) {
+      const e = new Error(/api key/i.test(msg) ? 'Your Gemini API key was rejected. Check it in Settings. (' + msg + ')' : msg);
+      e.fatal = true; throw e;
+    }
+    if (r.status >= 500 || /overloaded|high demand|unavailable|deadline/i.test(msg)) {
+      const e = new Error(`Google's servers are overloaded right now (${model}).`);
       e.busy = true; throw e;
     }
     throw new Error(msg);
   }
   const cand = data.candidates?.[0];
   const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
-  if (!text) throw new Error('The AI returned nothing' + (cand?.finishReason ? ` (${cand.finishReason})` : '') + '. Try again.');
+  if (!text) { const e = new Error('The AI returned nothing' + (cand?.finishReason ? ` (${cand.finishReason})` : '') + '.'); e.busy = true; throw e; }
   return { text, finishReason: cand?.finishReason };
 }
 
@@ -1066,6 +1300,7 @@ ${src.misconceptions?.length ? `STUDENT MISCONCEPTIONS (from past wrong answers)
 ${src.misconceptions.map(m => '- ' + m).join('\n')}` : ''}
 ${termBlock}
 ${settings.figures ? FIGURE_RULE : 'Do not attach any figure; put any data needed in the stem text.'}
+${visualsOn() ? VISUAL_RULE : ''}
 
 Write exactly ${qWord(n)} (NEW multiple-choice, exactly ${N} options each).
 For EVERY question give a "gist": 5-10 words naming the single fact or skill it tests, WITHOUT giving away the answer
@@ -1113,8 +1348,9 @@ ${excerpt}`;
           y: { type: 'ARRAY', items: { type: 'NUMBER' } } }, required: ['name', 'y'] } },
       }, required: ['kind', 'title'] } } : {}),
       ...(src.quota ? { topic: { type: 'STRING', enum: Object.keys(src.quota) } } : {}),
+      ...(visualsOn() ? { visual: VISUAL_SCHEMA } : {}),
     },
-    required: ['stem', 'options', 'answerIndex', 'explanation','cognitiveLevel', 'subtopic', 'gist', 'altStems', 'extraDistractors', 'keyTerms', 'style', 'whyWrong', 'why', ...(src.quota ? ['topic'] : []),...(isPaged(src) || marked ? ['sourcePage'] : []), ...(terms.length ? ['boldTerm'] : [])],
+    required: ['stem', 'options', 'answerIndex', 'explanation','cognitiveLevel', 'subtopic', 'gist', 'altStems', 'extraDistractors', 'keyTerms', 'style', 'whyWrong', 'why', ...(visualsOn() ? ['visual'] : []), ...(src.quota ? ['topic'] : []),...(isPaged(src) || marked ? ['sourcePage'] : []), ...(terms.length ? ['boldTerm'] : [])],
   };
   const { text, finishReason } = await callGemini({
     systemInstruction: { parts: [{ text: sysPrompt() }] },
@@ -1203,41 +1439,67 @@ async function takeFromBank(pool, n, have = []) {
   return got;
 }
 
-// One background worker per pool. Listeners get {type:'batch'|'error'|'done', err}.
+// One background worker per pool. Listeners get {type:'batch'|'error'|'done', err, fatal}.
+// An open quiz registers how many questions it still needs (w.needs). While anything is needed the worker
+// keeps going through busy servers and rate limits (waiting them out), and only gives up after several
+// consecutive failures or a hard error (bad key, daily quota gone). Without a waiting quiz it just tops up the bank.
 const workers = new Map();
-function fillBank(pool, { quickFirst = false, minTarget = 0 } = {}) {
+const liveNeed = () => { let n = 0; for (const w of workers.values()) for (const f of w.needs) n += Math.max(0, f() || 0); return n; };
+const MAX_FAILS = 6;
+function fillBank(pool, { quickFirst = false, minTarget = 0, need = null } = {}) {
   let w = workers.get(pool.key);
-  if (w) { w.minTarget = Math.max(w.minTarget, minTarget); return w; }
+  if (w) { w.minTarget = Math.max(w.minTarget, minTarget); if (need) w.needs.add(need); return w; }
   if (!settings.apiKey) return null;
-  w = { listeners: new Set(), notify: noop, minTarget };
+  w = { listeners: new Set(), notify: noop, minTarget, needs: new Set(need ? [need] : []) };
   const emit = async ev => { for (const f of [...w.listeners]) { try { await f(ev); } catch {} } };
+  const wanted = () => { let n = 0; for (const f of w.needs) n += Math.max(0, f() || 0); return n; };
   workers.set(pool.key, w);
   w.promise = (async () => {
-    let quick = quickFirst;
+    let quick = quickFirst, fails = 0, empty = 0;
     try {
-      // Clear out any repeats saved by older versions.
+      // Clear out any repeats or QC failures saved by older versions.
       await pool.update(r => { if (!pool.accept(r) || !r.bank?.length) return null;
-        const u = uniqueQs(r.bank); if (u.length === r.bank.length) return null; r.bank = u; return r; });
+        const u = uniqueQs(r.bank.filter(q => !qcProblem(q))); if (u.length === r.bank.length) return null; r.bank = u; return r; });
       await emit({ type: 'batch' });
-      for (let guard = 0; guard < 15; guard++) {
+      for (let guard = 0; guard < 60; guard++) {
         const s = await pool.source();
+        if (!s) break;
+        const want = wanted();
         const target = Math.max(bankTarget(), w.minTarget);
-        if (!s || s.bank.length >= target) break;
-        const n = quick ? FIRST_BATCH : Math.min(BATCH, Math.max(FIRST_BATCH, target - s.bank.length));
-        quick = false;
-        // Avoid repeats of both answered questions and ones already waiting in the bank.
-        const misconceptions = await missesFor(await pool.scope()).catch(() => []);
-        const src = { ...s.src, misconceptions, history: [...(s.src.history || []), ...s.bank, ...reservedFor(pool.key)] };
-        const qs = await checkNew(await generateQuiz(withQuota(src, n, [...s.bank, ...(s.src.history || []).slice(-40)]), n, msg => w.notify(msg)), msg => w.notify(msg));
-        if (!qs.length) continue;
-        const saved = await pool.update(r => pool.accept(r) ? (r.bank = [...(r.bank || []), ...qs], r) : null);
-        await libAdd(await pool.libMeta(), qs).catch(() => {});
-        if (!saved) break; // pages/guideline changed meanwhile
-        w.minTarget = 0;
-        await emit({ type: 'batch' });
+        if (!want && s.bank.length >= target) break;
+        const deficit = Math.max(want, target - s.bank.length);
+        const n = quick ? FIRST_BATCH : Math.min(BATCH, Math.max(FIRST_BATCH, deficit));
+        const ask = n + 2; // a little extra: QC, the duplicate filter and the cross-check each remove a few
+        try {
+          // Avoid repeats of answered questions, ones already waiting in the bank, and ones in the open quiz.
+          const misconceptions = await missesFor(await pool.scope()).catch(() => []);
+          const src = { ...s.src, misconceptions, history: [...(s.src.history || []), ...s.bank, ...reservedFor(pool.key)] };
+          let made;
+          try { made = await generateQuiz(withQuota(src, ask, [...s.bank, ...(s.src.history || []).slice(-40)]), ask, msg => w.notify(msg)); }
+          catch (err) { if (!/No usable/.test(err.message)) throw err; made = []; }
+          if (made.length) w.notify(`Cross-checking ${qWord(made.length)}…`);
+          const qs = made.length ? await checkNew(made, msg => w.notify(msg)) : [];
+          fails = 0;
+          if (!qs.length) {
+            if (++empty >= 4) throw Object.assign(new Error("Couldn't write questions that don't repeat ones you've already had. Try a wider page range."), { fatal: true });
+            continue;
+          }
+          empty = 0; quick = false;
+          const saved = await pool.update(r => pool.accept(r) ? (r.bank = [...(r.bank || []), ...qs], r) : null);
+          await libAdd(await pool.libMeta(), qs).catch(() => {});
+          if (!saved) break; // pages/guideline changed meanwhile
+          await emit({ type: 'batch' });
+        } catch (err) {
+          const giveUp = err.fatal || ++fails >= MAX_FAILS || !wanted();
+          await emit({ type: 'error', err, fatal: giveUp });
+          if (giveUp) break;
+          const wait = Math.min(30, 5 * fails);
+          for (let t = wait; t > 0 && wanted(); t--) { w.notify(`${err.message.split(' (')[0]} Retrying in ${t}s (attempt ${fails + 1} of ${MAX_FAILS})…`); await sleep(1000); }
+          if (!wanted()) break;
+        }
       }
     } catch (err) {
-      await emit({ type: 'error', err });
+      await emit({ type: 'error', err, fatal: true });
     } finally {
       workers.delete(pool.key);
       await emit({ type: 'done' });
@@ -1297,7 +1559,7 @@ function watchBank(pool) {
 // favouring questions you've got wrong, haven't seen yet, or haven't seen for a while.
 const savedQ = q => ({ stem: q.stem, options: q.options, answerIndex: q.answerIndex,
   explanation: q.explanation, cognitiveLevel: q.cognitiveLevel, subtopic: q.subtopic, topic: q.topic, gist: q.gist, sourcePage: q.sourcePage || 0,
-keyTerms: q.keyTerms || [], boldTerm: q.boldTerm || '', style: q.style || '', notes: q.notes || {}, why: q.why || null, vfy: q.vfy || 0, ...(q.figure ? { figure: q.figure } : {}) });
+keyTerms: q.keyTerms || [], boldTerm: q.boldTerm || '', style: q.style || '', notes: q.notes || {}, why: q.why || null, vfy: q.vfy || 0, vchk: q.vchk || 0, ...(q.figure ? { figure: q.figure } : {}), ...(q.visual ? { visual: q.visual } : {}) });
 const baseQ = q => ({ ...savedQ(q), altStems: q.altStems || [], extraDistractors: q.extraDistractors || [] });
 const libTarget = () => Math.max(0, Math.min(300, settings.libSize ?? DEFAULTS.libSize));
 const pagesOf = str => { try { return str ? parsePages(str, 1e6) : []; } catch { return []; } };
@@ -1351,7 +1613,7 @@ function schedule(e, correct, now = Date.now()) {
 }
 // Questions answered before spaced repetition existed get a sensible first due date.
 const dueAt = e => e.srs ? e.srs.due : !e.seen ? Infinity : (e.lastSeen || 0) + (e.wrong / e.seen >= 0.34 ? 1 : 3) * DAY;
-const isDue = (e, now = Date.now()) => !e.leech && dueAt(e) <= now;
+const isDue = (e, now = Date.now()) => !e.leech && !qcEntry(e) && dueAt(e) <= now;
 async function libMark(id, correct, { picked = null, stem = null, srs = true } = {}) {
   if (!id) return;
   await updateRec('library', id, e => {
@@ -1395,24 +1657,31 @@ async function pagesScope(pages) {
     return !!(r && overlaps(r[1]));
   };
 }
-async function libCount(scope) { const f = await scope; return (await libAll()).filter(f).length; }
+async function libCount(scope) { const f = await scope; return (await libAll()).filter(e => f(e) && !e.leech && !qcEntry(e)).length; }
 // One remixed version of a stored question: a different stem from last time (reworded or a new scenario),
 // fresh distractors, and the wrong option you picked before (if any) kept in as a distractor.
 const entryKey = e => e.q.topic || (e.chapterId ? 'ch:' + e.chapterId : e.q.subtopic || '');
 function variant(e, avoidStem = null) {
   const q = e.q, correct = q.options[q.answerIndex], N = optN();
+  const origWrong = q.options.filter((_, i) => i !== q.answerIndex);
   // Alternative stems and extra wrong options are only used once the item has passed a cross-check:
   // an unchecked recast scenario can quietly make a different option correct.
   const trusted = (q.vfy || 0) >= VERIFY_V;
-  const stems = [q.stem, ...(trusted ? q.altStems || [] : [])].filter(Boolean);
+  // QC: never use a stem version that gives the answer away.
+  const stems = [q.stem, ...(trusted ? q.altStems || [] : [])].filter(x => x && !qcLeak(x, correct, origWrong));
+  if (!stems.length) stems.push(q.stem);
   let pick = stems.filter(x => x !== e.lastStem && x !== avoidStem);
   if (!pick.length) pick = stems;
-  const stem = pick[Math.floor(Math.random() * pick.length)];
-  const seenOpt = new Set([norm(correct)]);
-  const allowed = new Set([...q.options, ...(trusted ? q.extraDistractors || [] : [])].map(norm));
+  let stem = pick[Math.floor(Math.random() * pick.length)];
+  const pool = [...origWrong, ...(trusted ? q.extraDistractors || [] : [])];
+  const allowed = new Set(pool.map(norm));
   const pastPick = (e.miss || []).map(m => m.opt).filter(o => o && allowed.has(norm(o))).reverse().slice(0, 1);
-  const wrongs = [...pastPick, ...shuffle([...q.options.filter((_, i) => i !== q.answerIndex), ...(trusted ? q.extraDistractors || [] : [])])]
-    .filter(o => { const k = norm(o); if (!k || seenOpt.has(k)) return false; seenOpt.add(k); return true; }).slice(0, N - 1);
+  // QC: wrong options are chosen to match the correct one in length and form, so none of them stands out.
+  let wrongs = pickWrongs(correct, pool, N - 1, new Set(origWrong), pastPick, 0.1);
+  if (wrongs.length < N - 1 || lengthCue(correct, wrongs) || qcLeak(stem, correct, wrongs)) {
+    wrongs = pickWrongs(correct, origWrong, N - 1, new Set(origWrong)); // fall back to the AI's original set
+    stem = q.stem;
+  }
   const options = shuffle([correct, ...wrongs]);
   return { ...q, stem, options, answerIndex: options.indexOf(correct), _lib: e.id, _key: entryKey(e), offline: true };
 }
@@ -1421,14 +1690,13 @@ function fitOptions(q) {
   const N = optN();
   if (!q || q.options.length === N) return q;
   const correct = q.options[q.answerIndex];
-  const pool = [...q.options.filter((_, i) => i !== q.answerIndex), ...(q.extraDistractors || [])];
-  const seen = new Set([norm(correct)]);
-  const wrongs = pool.filter(o => { const k = norm(o); if (!k || seen.has(k)) return false; seen.add(k); return true; });
+  const orig = q.options.filter((_, i) => i !== q.answerIndex);
+  const wrongs = pickWrongs(correct, [...orig, ...(q.extraDistractors || [])], N - 1, new Set(orig));
   if (wrongs.length < N - 1) return q;
-  const options = shuffle([correct, ...wrongs.slice(0, N - 1)]);
+  const options = shuffle([correct, ...wrongs]);
   return { ...q, options, answerIndex: options.indexOf(correct) };
 }
-const libScore = (e, now) => (e.seen ? 0 : 3) + (e.seen ? 4 * e.wrong / e.seen : 0)
+const libScore = (e, now) => ((e.q.vfy || 0) >= VERIFY_V ? 2 : 0) + (e.seen ? 0 : 3) + (e.seen ? 4 * e.wrong / e.seen : 0)
   + Math.min(5, (now - (e.lastSeen || 0)) / DAY) * 0.6 + Math.random() * 2.5;
 // Picks up to n entries in order, skipping any that repeat one already chosen (even paraphrased).
 function buildSet(entries, n, have = []) {
@@ -1463,7 +1731,7 @@ function spreadOrder(sorted) {
 }
 async function libPick(scope, n, skip = new Set(), have = [], bias = null) {
   const f = await scope, now = Date.now();
-  const items = (await libAll()).filter(e => f(e) && !skip.has(e.id) && !e.leech);
+  const items = (await libAll()).filter(e => f(e) && !skip.has(e.id) && !e.leech && !qcEntry(e)); // QC failures never shown
   const sorted = items.map(e => [libScore(e, now), e]).sort((a, b) => b[0] - a[0]).map(x => x[1]);
   if (!bias?.w) return buildSet(spreadOrder(sorted), n, have);
   const byBand = bias.w.map(() => []);
@@ -1559,27 +1827,40 @@ function notesBlock(q, wrongOpts) {
     `<li><i>${esc(o)}</i>: ${q.notes?.[norm(o)] ? esc(q.notes[norm(o)]) : '<span class="muted">…</span>'}</li>`).join('')}</ul>
     ${missing && (!isOnline() || !settings.apiKey) ? '<div class="muted">Some reasons will be added next time you are online.</div>' : ''}</div>`;
 }
-// Older questions (or remixed extra distractors) may lack a reason: ask the AI once, then keep it.
-async function fetchNotes(q, wrongOpts) {
+// Older questions may lack a reason for a wrong option (or remixed spare distractors), or were written before
+// explanation graphics existed. ONE request fills in both, then they're kept for good.
+async function fetchExtras(q, wrongOpts) {
   const need = wrongOpts.filter(o => !q.notes?.[norm(o)]);
-  if (!need.length || !isOnline() || !settings.apiKey) return false;
+  const wantVis = visualsOn() && !q.vchk && !q.visual;
+  if ((!need.length && !wantVis) || !isOnline() || !settings.apiKey) return { notes: false, visual: false };
+  if (liveNeed() > 0) return { notes: false, visual: false }; // don't spend free-tier requests while new quiz questions are being written
   const { text } = await callGemini({
-    contents: [{ role: 'user', parts: [{ text: `CSCS exam practice item.
+    contents: [{ role: 'user', parts: [{ text: `CSCS exam practice item (NSCA Essentials of Strength Training and Conditioning).
 Question: ${q.stem}
+Options: ${q.options.join(' | ')}
 Correct answer: ${q.options[q.answerIndex]}
 Explanation: ${q.explanation}
-For EACH of these WRONG options, give one specific sentence on why it is wrong for this question. Copy each option text exactly.
-${need.map(o => '- ' + o).join('\n')}` }] }],
-    generationConfig: { responseMimeType: 'application/json', temperature: 0.3, maxOutputTokens: 4096,
+${need.length ? `For EACH of these WRONG options, give one specific sentence on why it is wrong for this question ("notes"). Copy each option text exactly.
+${need.map(o => '- ' + o).join('\n')}` : 'Return "notes" as an empty list.'}
+${wantVis ? VISUAL_RULE.replace('for EVERY question decide', 'decide') : ''}` }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.3, maxOutputTokens: 6144,
       responseSchema: { type: 'OBJECT', properties: { notes: { type: 'ARRAY', items: { type: 'OBJECT',
-        properties: { option: { type: 'STRING' }, reason: { type: 'STRING' } }, required: ['option', 'reason'] } } }, required: ['notes'] } },
+        properties: { option: { type: 'STRING' }, reason: { type: 'STRING' } }, required: ['option', 'reason'] } },
+        ...(wantVis ? { visual: VISUAL_SCHEMA } : {}) }, required: ['notes', ...(wantVis ? ['visual'] : [])] } },
   }, noop);
-  const got = {};
-  for (const n of JSON.parse(text).notes || []) if (n?.option && n?.reason && norm(n.option) !== norm(q.options[q.answerIndex])) got[norm(n.option)] = String(n.reason).trim();
-  if (!Object.keys(got).length) return false;
-  q.notes = { ...(q.notes || {}), ...got };
-  await updateRec('library', q._lib || norm(q.stem), e => e ? (e.q.notes = { ...(e.q.notes || {}), ...got }, e) : null).catch(() => {});
-  return true;
+  const res = JSON.parse(text), got = {};
+  for (const n of res.notes || []) if (n?.option && n?.reason && norm(n.option) !== norm(q.options[q.answerIndex])) got[norm(n.option)] = String(n.reason).trim();
+  const vis = wantVis ? cleanVisual(res.visual) : null;
+  if (Object.keys(got).length) q.notes = { ...(q.notes || {}), ...got };
+  if (wantVis) { q.vchk = 1; if (vis) q.visual = vis; }
+  if (Object.keys(got).length || wantVis)
+    await updateRec('library', q._lib || norm(q.stem), e => {
+      if (!e) return null;
+      e.q.notes = { ...(e.q.notes || {}), ...got };
+      if (wantVis) { e.q.vchk = 1; if (vis) e.q.visual = vis; }
+      return e;
+    }).catch(() => {});
+  return { notes: !!Object.keys(got).length, visual: !!vis };
 }
 
 
@@ -1602,7 +1883,7 @@ Explanation: ${q.explanation || ''}
 Alternative stems:
 ${(q.altStems || []).map((a, i) => `${i + 1}) ${a}`).join('\n') || '(none)'}
 Extra distractors:
-${(q.extraDistractors || []).map(o => '- ' + o).join('\n') || '(none)'}`).join('\n\n');
+${(q.extraDistractors || []).map(o => '- ' + o).join('\n') || '(none)'}${q.visual ? `\nExplanation graphic: ${JSON.stringify(q.visual)}` : ''}`).join('\n\n');
   const prompt = `Review each numbered item.
 1. Decide which listed option is the single best answer to the MAIN stem.
    - It is the keyed answer and the fact is correct: verdict "ok".
@@ -1614,7 +1895,12 @@ ${(q.extraDistractors || []).map(o => '- ' + o).join('\n') || '(none)'}`).join('
    answer, or which are ambiguous.
 3. "badDistractors": the exact text of any wrong option or extra distractor that could also be argued correct for the
    main stem or any kept alternative stem.
-4. "reason": one short sentence for the student.
+4. QUALITY: verdict "drop" if the main stem gives away the answer (its key words or an obvious derivative appear in the
+stem), or if the keyed option obviously stands out (much longer, more detailed, different form). List as "badAltStems"
+any alternative stem that gives away the answer.
+5. "badVisual": true if the item's explanation graphic contains anything incorrect, or contradicts the keyed answer or
+explanation; otherwise false.
+6. "reason": one short sentence for the student.
 Return one review per item, with "n" = the item number.
 
 ITEMS:
@@ -1629,7 +1915,7 @@ ${text || '(no excerpt available: rely on the NSCA Essentials textbook content)'
       responseSchema: { type: 'OBJECT', properties: { reviews: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
         n: { type: 'INTEGER' }, verdict: { type: 'STRING', enum: ['ok', 'fix', 'drop'] }, correctOption: { type: 'STRING' },
         explanation: { type: 'STRING' }, badAltStems: { type: 'ARRAY', items: { type: 'INTEGER' } },
-        badDistractors: { type: 'ARRAY', items: { type: 'STRING' } }, reason: { type: 'STRING' } },
+        badDistractors: { type: 'ARRAY', items: { type: 'STRING' } }, badVisual: { type: 'BOOLEAN' }, reason: { type: 'STRING' } },
         required: ['n', 'verdict', 'reason'] } } }, required: ['reviews'] } },
   }, notify);
   const res = new Array(qs.length);
@@ -1658,7 +1944,9 @@ function applyVerdict(q, v) {
   }
   const notes = fixed ? {} : { ...(q.notes || {}) };
   delete notes[norm(options[ai])];
-  return { ...q, options, answerIndex: ai, explanation, notes, why: fixed ? null : q.why,
+  // A wrong graphic is removed; after a re-key the old graphic can't be trusted, so a new one is made on demand.
+  const visual = fixed || v.badVisual ? null : q.visual || null, vchk = fixed ? 0 : q.vchk || 0;
+  return { ...q, options, answerIndex: ai, explanation, notes, why: fixed ? null : q.why, visual, vchk,
     altStems: (q.altStems || []).filter((_, k) => !badAlt.has(k + 1)), extraDistractors: extra, vfy: VERIFY_V, ...(fixed ? { _fixed: true } : {}) };
 }
 // New AI questions are checked before they are saved. If the check can't run (busy, offline) they are kept unchecked.
@@ -1811,10 +2099,12 @@ function libToolsCard(key, canRebuild) {
     <div class="muted" id="libHealth" style="margin-top:6px">…</div>
     <button type="button" class="secondary" data-act="check">✅ Cross-check answers with AI</button>
     ${canRebuild ? `<button type="button" class="secondary" data-act="rebuild">🔄 Clear &amp; rebuild (wider page coverage)</button>` : ''}
+    <button type="button" class="secondary" data-act="qc">🧹 Delete questions that fail the quality check</button>
     <button type="button" class="danger" data-act="clear">🗑 Clear offline bank</button>
     <button type="button" class="secondary" data-act="stop" hidden>■ Stop</button>
     <div class="status" id="libStatus" aria-live="polite"></div>
     <details class="mix"><summary>What these do</summary><ul>
+      <li><b>Quality check</b> (automatic, no AI needed): hides questions whose stem gives the answer away, whose correct option stands out by length, or with no real explanation. Remixed versions only use stems and wrong options that pass. The delete button removes the failures for good.</li>
       <li><b>Cross-check</b>: the AI re-reads the source pages and confirms each saved answer. Wrong keys are corrected (and their stats reset); ambiguous or unsupported questions are removed.</li>
       <li>Until a question passes a check it is only shown in its original wording, because unchecked reworded scenarios and spare wrong options are where most wrong answers came from.</li>
       <li><b>Rebuild</b>: deletes these saved questions and writes a fresh set, each batch aimed at the pages with the fewest questions, and cross-checked before saving.</li>
@@ -1824,6 +2114,8 @@ async function libHealth(scopeFn, pages = []) {
   const f = await scopeFn(), lib = (await libAll()).filter(f);
   if (!lib.length) return 'No saved questions here yet.';
   const v = lib.filter(e => (e.q.vfy || 0) >= VERIFY_V).length;
+  const bad = lib.filter(e => qcEntry(e));
+  const why = {}; bad.forEach(e => { const p = qcEntry(e); why[p] = (why[p] || 0) + 1; });
   const per = new Map();
   lib.forEach(e => { const pg = e.page || e.q.sourcePage; if (pg) per.set(pg, (per.get(pg) || 0) + 1); });
   const miss = pages.filter(pg => !per.has(pg)), noPage = lib.filter(e => !(e.page || e.q.sourcePage)).length;
@@ -1831,7 +2123,8 @@ async function libHealth(scopeFn, pages = []) {
   return `${qWord(lib.length)} saved · ${v} cross-checked · ${lib.length - v} unchecked` +
     (pages.length ? `<br>Covers ${pages.length - miss.length} of ${pages.length} pages${top ? ` · most on ${esc(top)}` : ''}` +
       (miss.length ? `<br>No questions yet: pp. ${esc(fmtPages(miss))} <span class="muted">(figure-only pages are skipped)</span>` : '') : '') +
-    (noPage ? `<br>${noPage} without a page number (older questions)` : '');
+    (noPage ? `<br>${noPage} without a page number (older questions)` : '') +
+    (bad.length ? `<br>⚠️ ${qWord(bad.length)} failed the quality check and are hidden from quizzes (${esc(Object.entries(why).map(([k, n]) => `${n}: ${k}`).join('; '))}).` : '<br>✅ All pass the quality check.');
 }
 // cfg = { key, scope: () => Promise<filter>, pages: () => [], pool?, rebuild?: async (say, stopped) => {}, clearAll?, after? }
 function wireLibTools(cfg) {
@@ -1865,6 +2158,15 @@ function wireLibTools(cfg) {
       const t = await crossCheck(cfg.scope, all, say, stopped);
       say(`${stopped() ? 'Stopped. ' : 'Done. '}${t.ok} confirmed, ${t.fixed} corrected, ${t.dropped} removed${stopped() ? ' (tap again to continue)' : ''}.`);
     });
+  });
+  c.querySelector('[data-act=qc]').addEventListener('click', async () => {
+    if (libJob.key) return say('Wait for the running job, or tap Stop.', true);
+    const f = await cfg.scope(), ids = new Set((await libAll()).filter(e => f(e) && qcEntry(e)).map(e => e.id));
+    if (!ids.size) return say('Nothing to delete: every saved question passes the quality check.');
+    if (!confirm(`Delete ${qWord(ids.size)} that fail the quality check? They are already hidden from quizzes.`)) return;
+    await libDelete(ids); await purgeFromBanks(ids);
+    say(`Deleted ${qWord(ids.size)}. Tap Rebuild (or just keep practising online) to replace them with fresh ones.`);
+    await refresh(); cfg.after?.();
   });
   c.querySelector('[data-act=rebuild]')?.addEventListener('click', () => {
     if (!confirm('Delete the saved offline questions here and write a fresh, cross-checked set? Spaced-repetition progress for these questions is lost. Keep the app open while it works (a few minutes).')) return;
@@ -1922,67 +2224,99 @@ async function runQuiz(opts) {
 
   const qs = fixed ? [...fixed] : await takeFromBank(pool, count);
   if (!fixed && pool) reserved.set(pool.key, qs);
-  let need = fixed ? 0 : count - qs.length, finished = false, failure = null, waiter = null, mixed = 0;
+  // need = questions still to come. New AI questions always come first; the offline bank is ONLY used if you tap it.
+  let need = fixed ? 0 : count - qs.length, stopped = false, failure = null, dead = false, waiter = null, mixed = 0, status = '';
   const wake = () => { const f = waiter; waiter = null; f?.(); };
-  // Fill whatever is still missing from the offline bank (remixed).
+  const pending = () => need > 0 && !stopped;
+  const needFn = () => (live() && !stopped ? need : 0);
+  let idx = 0, waitPaint = null;
+  // Fill what is still missing from the offline bank (remixed, quality-checked). Only on request.
   const fromLibrary = async () => {
     if (need <= 0) return 0;
     const more = await libPick(opts.scope(), need, new Set(qs.map(q => q._lib || norm(q.stem))), qs, opts.bias?.());
     qs.push(...more); need -= more.length; mixed += more.length;
     return more.length;
   };
+  // Starts (or joins) the background writer for this pool and feeds its batches straight into the quiz.
+  const attach = () => {
+    failure = null; dead = false; status = '';
+    if (!settings.apiKey) { dead = true; failure = Object.assign(new Error('Add your Gemini API key in Settings to make new questions.'), { noKey: true }); return; }
+    if (!isOnline()) { dead = true; failure = new Error("You're offline, so new questions can't be written right now."); return; }
+    const w = fillBank(pool, { quickFirst: qs.length === 0, need: needFn });
+    if (!w) { dead = true; failure = new Error('Could not start writing questions.'); return; }
+    w.notify = msg => { if (live()) { status = msg; waitPaint?.(); } };
+    const onEv = async ev => {
+      if (ev.type === 'batch' && need > 0) {
+        const more = await takeFromBank(pool, need, qs);
+        qs.push(...more); need -= more.length;
+        if (more.length) status = '';
+      }
+      if (ev.type === 'error') { failure = ev.err; if (ev.fatal) dead = true; }
+      if (ev.type === 'done' && need > 0 && !stopped) { dead = true; failure = failure || new Error('Stopped writing questions.'); }
+      if (need <= 0 || ev.type === 'done') w.listeners.delete(onEv);
+      wake();
+    };
+    w.listeners.add(onEv);
+  };
+  if (need > 0) attach();
+  else if (!fixed) fillBank(pool); // quietly top the bank back up for next time
 
-  if (need > 0 && (!isOnline() || !settings.apiKey)) {
-    await fromLibrary();
-    finished = true;
-    if (!qs.length) failure = new Error(!isOnline() ? "You're offline and the offline bank has no questions for this yet." : 'Add your Gemini API key in Settings to make new questions.');
-  } else if (need > 0) {
-    const w = fillBank(pool, { quickFirst: qs.length === 0, minTarget: need });
-    if (!w) {
-      finished = true;
-      failure = new Error(settings.apiKey ? 'No saved questions left.' : 'Add your Gemini API key in Settings to make new questions.');
-    } else {
-      w.notify = msg => { if (live()) { const p = view.querySelector('.center.muted'); if (p) p.textContent = msg; } };
-      const onEv = async ev => {
-        if (ev.type === 'batch' && need > 0) {
-          const more = await takeFromBank(pool, need, qs);
-          qs.push(...more); need -= more.length;
-        }
-        if (ev.type === 'error') { failure = ev.err; await fromLibrary(); }
-        if (ev.type === 'done') finished = true;
-        if (need <= 0 || ev.type === 'done') w.listeners.delete(onEv);
-        wake();
-      };
-      w.listeners.add(onEv);
-    }
-  } else if (!fixed) {
-    fillBank(pool); // quietly top the bank back up for next time
-  }
-  const pending = () => need > 0 && !finished;
-
-  if (!qs.length) {
-    const libN = await libCount(opts.scope());
+  // Waiting screen, used before the first question and whenever the next one isn't written yet.
+  // You decide: keep waiting for new questions (default), retry, use the offline bank, or finish early.
+  async function waitForNext() {
+    if (idx < qs.length || !pending()) return;
+    const libN = (await libPick(opts.scope(), need, new Set(qs.map(q => q._lib || norm(q.stem))), qs, opts.bias?.())).length;
     if (!live()) return;
-    view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted" aria-live="polite">Writing the first ${qWord(Math.min(FIRST_BATCH, count))}…<br>Usually 5–20 seconds. The rest load while you answer.</p>
-      ${libN ? `<button type="button" class="secondary" id="useLib">Don't wait: use offline bank now (${libN} saved)</button>
-      <div class="muted center">New questions keep being made in the background for next time.</div>` : ''}`;
-    $('#useLib')?.addEventListener('click', async () => { await fromLibrary(); finished = true; wake(); });
-    while (!qs.length && pending()) await new Promise(r => { waiter = r; });
-    if (!live()) return;
-    if (!qs.length) {
-      const key = !settings.apiKey;
-      const rv = await libCount(opts.scope());
-      if (!live()) return;
-      view.innerHTML = `<div class="card ${key ? 'warn' : ''}"><b>Couldn't load questions</b><p class="error">${esc(failure?.message || 'Unknown error.')}</p></div>
-        ${rv ? `<button type="button" class="primary" id="review">Practise ${qWord(Math.min(rv, count))} from your offline bank</button>` : ''}
-        <button type="button" class="${rv ? 'secondary' : 'primary'}" id="retry">${key ? 'Open Settings' : 'Try again'}</button>`;
-      $('#retry').addEventListener('click', () => key ? settingsView() : runQuiz(opts));
-      $('#review')?.addEventListener('click', () => startOffline(opts));
-      return;
-    }
+    const t0 = Date.now();
+    view.innerHTML = `<div class="card center">
+        <div class="spinner" role="status" id="wSpin" style="margin-top:10px"></div>
+        <b id="wHead"></b>
+        <div class="muted" id="wCount" style="margin-top:4px"></div>
+        <div class="muted" id="wStatus" aria-live="polite" style="margin-top:8px;min-height:1.4em"></div>
+        <p class="error" id="wErr" hidden></p></div>
+      <div class="card warn" id="wSlow" hidden>Taking longer than usual. You can keep waiting for new questions, or use your offline bank for the rest.</div>
+      <button type="button" class="primary" id="wRetry" hidden></button>
+      <button type="button" class="secondary" id="wLib" ${libN ? '' : 'hidden'}>📚 Use offline bank for the remaining ${qWord(Math.min(libN, need))}</button>
+      ${idx > 0 ? `<button type="button" class="secondary" id="wEnd">Finish now and see my score (${qWord(idx)} answered)</button>` : ''}
+      <button type="button" class="secondary" id="wBack">${esc(backLabel)}</button>`;
+    waitPaint = () => {
+      if (!live() || !$('#wHead')) return;
+      const secs = Math.round((Date.now() - t0) / 1000);
+      $('#wSpin').hidden = dead;
+      $('#wHead').textContent = dead ? "New questions couldn't be written" : idx === 0 ? 'Writing fresh questions for you…' : 'Writing the next new questions…';
+      $('#wCount').textContent = `${Math.min(qs.length, count)} of ${count} ready${dead ? '' : ` · ${secs}s`} · the rest keep loading while you answer`;
+      $('#wStatus').textContent = dead ? '' : status || 'Each batch is written and then cross-checked, usually 20–60 seconds.';
+      $('#wErr').hidden = !(dead && failure); $('#wErr').textContent = failure?.message || '';
+      $('#wSlow').hidden = dead || secs < 45 || !libN;
+      $('#wRetry').hidden = !dead;
+      $('#wRetry').textContent = failure?.noKey ? 'Open Settings' : '🔄 Try again (new questions)';
+    };
+    const tick = setInterval(() => { if (!live() || !$('#wHead')) clearInterval(tick); else waitPaint(); }, 1000);
+    waitPaint();
+    $('#wRetry').addEventListener('click', () => { if (failure?.noKey) return settingsView(); attach(); waitPaint(); });
+    $('#wLib')?.addEventListener('click', async () => {
+      $('#wLib').disabled = true;
+      await fromLibrary();
+      if (need > 0 && dead) stopped = true; // nothing more can come: finish with what there is
+      wake();
+    });
+    $('#wEnd')?.addEventListener('click', () => { stopped = true; wake(); });
+    $('#wBack').addEventListener('click', back);
+    while (idx >= qs.length && pending() && live()) await new Promise(r => { waiter = r; });
+    clearInterval(tick); waitPaint = null;
   }
 
-  let idx = 0, score = 0, removed = 0;
+  await waitForNext();
+  if (!live()) return;
+  if (!qs.length) { // finished/left without a single question
+    view.innerHTML = `<div class="card"><b>No questions loaded</b><p class="muted">${esc(failure?.message || 'You stopped before any question was ready.')}</p></div>
+      <button type="button" class="primary" id="retry">Try again</button><button type="button" class="secondary" id="bk">${esc(backLabel)}</button>`;
+    $('#retry').addEventListener('click', () => runQuiz(opts));
+    $('#bk').addEventListener('click', back);
+    return;
+  }
+
+  let score = 0, removed = 0;
   const missed = [], rightOnes = [];
   const total = () => qs.length + (pending() ? need : 0);
 
@@ -2000,11 +2334,8 @@ async function runQuiz(opts) {
 
   async function next() {
     idx++;
-    if (idx >= qs.length && pending()) {
-      view.innerHTML = `<div class="spinner" role="status"></div><p class="center muted" aria-live="polite">Loading the next questions…</p>`;
-      while (idx >= qs.length && pending()) await new Promise(r => { waiter = r; });
-      if (!live()) return;
-    }
+    await waitForNext();
+    if (!live()) return;
     idx < qs.length ? renderQ() : renderEnd();
   }
 
@@ -2022,6 +2353,7 @@ async function runQuiz(opts) {
     const wrongOpts = q.options.filter((_, k) => k !== q.answerIndex);
     $('#after').innerHTML = `
       <div class="explain"><b>${correct ? 'Correct.' : 'Not quite.'}</b> ${esc(q.explanation)}
+        <div id="vis">${renderVisual(q.visual)}</div>
         ${q.boldTerm ? `<div class="muted" style="margin-top:6px">📌 Textbook key term: <b>${esc(q.boldTerm)}</b>${q.sourcePage ? ` · p. ${q.sourcePage}` : ''}</div>` : ''}<div id="notes">${notesBlock(q, wrongOpts)}</div></div>
       <div class="two"><button type="button" class="secondary" id="recheckBtn">🔍 Re-check answer</button><button type="button" class="secondary" id="flagBtn">🚩 Remove question</button></div>
       <div class="status" id="flagSt" aria-live="polite"></div>
@@ -2029,7 +2361,11 @@ async function runQuiz(opts) {
     $('#next').addEventListener('click', next);
     wireReport(q, i, correct);
     $('#next').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    fetchNotes(q, wrongOpts).then(ok => { if (ok && live() && qs[idx] === q && $('#notes')) $('#notes').innerHTML = notesBlock(q, wrongOpts); }).catch(() => {});
+    fetchExtras(q, wrongOpts).then(r => {
+      if (!live() || qs[idx] !== q) return;
+      if (r.notes && $('#notes')) $('#notes').innerHTML = notesBlock(q, wrongOpts);
+      if (r.visual && $('#vis')) $('#vis').innerHTML = renderVisual(q.visual);
+    }).catch(() => {});
     if (!opts.noSrs) libMark(q._lib || norm(q.stem), correct, { picked: correct ? null : q.options[i], stem: q.stem }).catch(() => {});
     await record({ stem: q.stem, correct, subtopic: q.subtopic, t: Date.now(), q: savedQ(q), offline: !!q.offline });
   }
@@ -2070,7 +2406,8 @@ async function runQuiz(opts) {
         if (k < 0) return fst(`✏️ Corrected in your bank: ${good}. ${v.reason || ''}`);
         view.querySelectorAll('.opt').forEach(b => { const bi = Number(b.dataset.i); b.classList.remove('correct', 'wrong');
           if (bi === k) b.classList.add('correct'); else if (bi === picked) b.classList.add('wrong'); });
-        const nowRight = picked === k, fq = { ...q, answerIndex: k, explanation: nq.explanation, notes: {} };
+        const nowRight = picked === k, fq = { ...q, answerIndex: k, explanation: nq.explanation, notes: {}, visual: null, vchk: 0 };
+          if ($('#vis')) $('#vis').innerHTML = ''; // the old graphic belonged to the wrong key
         if (nowRight && !right) { score++; const m = missed.findIndex(x => x.q === q); if (m >= 0) missed.splice(m, 1); }
         if (!nowRight && right) { score--; rightOnes.splice(rightOnes.indexOf(q), 1); missed.push({ q: fq, picked }); }
         if (!nowRight && !right) { const m = missed.find(x => x.q === q); if (m) m.q = fq; }
@@ -2089,8 +2426,8 @@ async function runQuiz(opts) {
         <div class="score">${score} / ${n}</div>
         <div class="muted">${pct}% · CSCS pass mark is a scaled score of 70</div>
       </div>
-      ${short && !fixed ? `<div class="card warn">Only ${qWord(idx)} of ${count} could be loaded${failure ? `: ${esc(failure.message)}` : '.'}</div>` : ''}
-      ${mixed && !fixed ? `<div class="card muted">${qWord(mixed)} came from your offline bank because new ones couldn't be made in time.</div>` : ''}
+      ${short && !fixed ? `<div class="card warn">You finished with ${qWord(idx)} of ${count}${failure && dead ? `: ${esc(failure.message)}` : '.'}</div>` : ''}
+      ${mixed && !fixed ? `<div class="card muted">${qWord(mixed)} came from your offline bank (you chose to use it).</div>` : ''}
       ${missed.length && !opts.isRetry ? `<button type="button" class="primary" id="retryMissed">🔁 Retry the ${qWord(missed.length)} you missed</button>
         <div class="muted center">A separate short round with reworded stems and fresh wrong options, so nothing repeats inside this test.</div>` : ''}
       ${opts.isRetry ? '' : `<button type="button" class="${missed.length ? 'secondary' : 'primary'}" id="again">New quiz (${qWord(count)})</button>`}
@@ -2108,6 +2445,7 @@ async function runQuiz(opts) {
           ${q.notes?.[norm(q.options[picked])] ? `<p class="muted" style="margin:0 0 6px">Why not: ${esc(q.notes[norm(q.options[picked])])}</p>` : ''}
           <p style="margin:0 0 8px">Correct: <b>${esc(q.options[q.answerIndex])}</b></p>
           <div class="muted">${esc(q.explanation)}</div>
+          ${renderVisual(q.visual)}
         </div>`).join('') : ''}`;
     $('#again')?.addEventListener('click', () => opts.again ? opts.again() : runQuiz(opts));
     $('#done').addEventListener('click', back);
@@ -2460,7 +2798,7 @@ async function startReview(kind, count, keys = []) {
   let cands = [];
   if (kind === 'due') cands = lib.filter(e => isDue(e, now)).sort((a, b) => duePriority(b, now) - duePriority(a, now));
   else {
-    const pool = kind === 'drill' ? lib.filter(e => !e.leech && keys.includes(statKey(e, chMap))) : lib.filter(e => !e.leech);
+    const pool = (kind === 'drill' ? lib.filter(e => !e.leech && keys.includes(statKey(e, chMap))) : lib.filter(e => !e.leech)).filter(e => !qcEntry(e));
     cands = pool.map(e => [libScore(e, now) + (isDue(e, now) ? 3 : 0), e]).sort((a, b) => b[0] - a[0]).map(x => x[1]);
   }
   const set = buildSet(cands, count);
@@ -2554,6 +2892,7 @@ function settingsView() {
       <select id="optn"><option value="3" ${optN() === 3 ? 'selected' : ''}>3 (current CSCS exam format)</option><option value="4" ${optN() === 4 ? 'selected' : ''}>4</option></select>
       <div class="muted">Matches the real exam. Saved questions are re-fitted automatically.</div>
       <label class="chk"><input id="figs" type="checkbox" ${settings.figures ? 'checked' : ''}><span>Data figures (tables and graphs)<small>Only for outline tasks that involve interpreting data (test results, statistics, research, exercise responses), at most 1 in 6 questions.</small></span></label>
+      <label class="chk"><input id="visChk" type="checkbox" ${visualsOn() ? 'checked' : ''}><span>Graphics in explanations<small>After you answer, a small diagram is shown when it helps: a step-by-step process, a side-by-side comparison, zones on a scale (e.g. %1RM per goal) or a textbook curve. Older saved questions get one the first time you answer them online.</small></span></label>
       <label class="chk"><input id="verifyChk" type="checkbox" ${settings.verify ? 'checked' : ''}><span>Cross-check new questions before saving<small>A second AI pass confirms each answer against the textbook pages; wrong keys are fixed, ambiguous items dropped. Uses one extra request per batch.</small></span></label>
       <button class="primary" type="submit">Save</button>
       <button class="secondary" type="button" id="test">Test my key</button>
@@ -2575,6 +2914,7 @@ function settingsView() {
     settings.optCount = $('#optn').value === '4' ? 4 : 3;
     settings.figures = $('#figs').checked;
     settings.verify = $('#verifyChk').checked;
+    settings.visuals = $('#visChk').checked;
     saveSettings();
   };
   $('#f').addEventListener('submit', e => { e.preventDefault(); read(); status.className = 'status'; status.textContent = 'Saved.'; });
@@ -2609,6 +2949,7 @@ async function warmUp() {
     (await allChapters()).filter(last).sort((a, b) => last(b) - last(a)).slice(0, 3)
       .forEach(c => pools.push(chapterPool(c.id)));
     for (const p of pools) {
+      if (liveNeed() > 0) break;
       const w = bankTarget() ? fillBank(p) : null;
       if (!w) continue;
       let err = null;
@@ -2626,6 +2967,7 @@ async function warmUp() {
         const lib = (await libAll()).filter(scope);
         if (lib.length >= libTarget()) break;
         if (libJob.key) break; // a rebuild / cross-check is already using the quota
+        if (liveNeed() > 0) break; // a quiz is waiting for new questions: it gets the quota first
         try { await libBatch(p, s, scope, noop); } catch { failed = true; break; }
       }
     }
